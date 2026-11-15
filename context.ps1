@@ -16,10 +16,6 @@
 #>
 
 # --- Configuration ---
-# Set the URL for your project's OpenAPI JSON specification.
-# If this is an empty string (""), the script will skip the OpenAPI prompt.
-$openApiUrl = "http://127.0.0.1:9475/openapi.json"
-
 # Excluded from BOTH the file tree and file contents (even if tracked by Git).
 $additionalIgnorePatterns = @(
     ".sqlx/"
@@ -51,16 +47,9 @@ Write-Host "Project root set to: $projectRoot"
 
 Function Read-YesNoPrompt($prompt, [ValidateSet('y', 'n')]$default)
 {
-    $options = if ($default -eq 'y')
-    {
-        '(Y/n)'
-    }
-    else
-    {
-        '(y/N)'
-    }
+    $options = if ($default -eq 'y') { '(Y/n)' } else { '(y/N)' }
     $response = Read-Host -Prompt "$prompt $options"
-    if ( [string]::IsNullOrWhiteSpace($response))
+    if ([string]::IsNullOrWhiteSpace($response))
     {
         return $default
     }
@@ -112,22 +101,13 @@ Function Get-RepoRelativeFiles([string]$targetDir, [string[]]$extraIgnorePattern
     $results = New-Object System.Collections.Generic.List[string]
     foreach ($rel in $rawFiles)
     {
-        if ( [string]::IsNullOrWhiteSpace($rel))
-        {
-            continue
-        }
+        if ([string]::IsNullOrWhiteSpace($rel)) { continue }
 
         # Skip tracked files that were deleted locally in the working tree
         $fullPath = Join-Path $targetDir ($rel -replace '/', '\')
-        if (-not [System.IO.File]::Exists($fullPath))
-        {
-            continue
-        }
+        if (-not [System.IO.File]::Exists($fullPath)) { continue }
 
-        if (Test-PathAgainstPatterns -relativePath $rel -patterns $extraIgnorePatterns)
-        {
-            continue
-        }
+        if (Test-PathAgainstPatterns -relativePath $rel -patterns $extraIgnorePatterns) { continue }
 
         $results.Add($rel)
     }
@@ -137,7 +117,7 @@ Function Get-RepoRelativeFiles([string]$targetDir, [string[]]$extraIgnorePattern
 
 Function Format-FileTree([string[]]$relativePaths)
 {
-    $rootNode = @{ }
+    $rootNode = @{}
     foreach ($rel in $relativePaths)
     {
         $parts = $rel -split '/'
@@ -157,7 +137,7 @@ Function Format-FileTree([string[]]$relativePaths)
             {
                 if (-not $curr.ContainsKey($part) -or $null -eq $curr[$part])
                 {
-                    $curr[$part] = @{ }
+                    $curr[$part] = @{}
                 }
                 $curr = $curr[$part]
             }
@@ -174,26 +154,12 @@ Function Format-FileTree([string[]]$relativePaths)
         {
             $name = $keys[$i]
             $isLast = ($i -eq $keys.Count - 1)
-            $marker = if ($isLast)
-            {
-                "\-- "
-            }
-            else
-            {
-                "+-- "
-            }
+            $marker = if ($isLast) { "\-- " } else { "+-- " }
             $lines.Add("$indent$marker$name")
 
             if ($null -ne $node[$name])
             {
-                $newIndent = $indent + $( if ($isLast)
-                {
-                    "    "
-                }
-                else
-                {
-                    "|   "
-                } )
+                $newIndent = $indent + $(if ($isLast) { "    " } else { "|   " })
                 Walk-Tree -node $node[$name] -indent $newIndent
             }
         }
@@ -220,7 +186,7 @@ if ((Read-YesNoPrompt -prompt "`nAdd folder structure?" -default 'n') -eq 'y')
     $contextBuilder.AppendLine() | Out-Null
     $contextBuilder.AppendLine('```') | Out-Null
     $contextBuilder.AppendLine() | Out-Null
-    Write-Host "Added file & directory structure ($( $files.Count ) files)." -ForegroundColor Green
+    Write-Host "Added file & directory structure ($($files.Count) files)." -ForegroundColor Green
 }
 
 # Create a URI for the project root to be used for calculating relative paths.
@@ -231,19 +197,16 @@ $allContentIgnorePatterns = $additionalIgnorePatterns + $contentOnlyIgnorePatter
 $clipboardItems = Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue
 if ($clipboardItems)
 {
-    Write-Host "`nProcessing $( $clipboardItems.Count ) item(s) from the clipboard..." -ForegroundColor Yellow
+    Write-Host "`nProcessing $($clipboardItems.Count) item(s) from the clipboard..." -ForegroundColor Yellow
 
     foreach ($item in $clipboardItems)
     {
         $itemPath = $item.FullName
-        if (-not (Test-Path -LiteralPath $itemPath))
-        {
-            continue
-        }
+        if (-not (Test-Path -LiteralPath $itemPath)) { continue }
 
         if (Test-Path -LiteralPath $itemPath -PathType Container)
         {
-            Write-Host "`nAdding all files in directory: $( $item.Name )" -ForegroundColor Yellow
+            Write-Host "`nAdding all files in directory: $($item.Name)" -ForegroundColor Yellow
             $dirFiles = Get-RepoRelativeFiles -targetDir $itemPath -extraIgnorePatterns $allContentIgnorePatterns
 
             foreach ($relInDir in $dirFiles)
@@ -273,7 +236,7 @@ if ($clipboardItems)
             $contextBuilder.AppendLine([System.IO.File]::ReadAllText($itemPath)) | Out-Null
             $contextBuilder.AppendLine('```') | Out-Null
             $contextBuilder.AppendLine() | Out-Null
-            Write-Host "Added: $( $item.Name )" -ForegroundColor Green
+            Write-Host "Added: $($item.Name)" -ForegroundColor Green
         }
     }
 }
