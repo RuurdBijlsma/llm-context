@@ -7,12 +7,12 @@
 .DESCRIPTION
     This script automates the collection of project information to create a detailed context for an LLM.
     It gathers:
-    - A file and directory tree structure.
+    - A file and directory tree structure (respecting all nested .gitignore files).
     - Content of files or directories selected via the clipboard.
     - The output of 'git diff' for uncommitted changes.
-    - An OpenAPI specification from a configured URL.
 
-    The final context is placed on the clipboard. The script is designed to be run from the root of a Git repository.
+    The final context is placed on the clipboard. The script can be run from the Git repo root
+    or any subdirectory inside it.
 #>
 
 # --- Configuration ---
@@ -20,42 +20,44 @@
 # If this is an empty string (""), the script will skip the OpenAPI prompt.
 $openApiUrl = "http://127.0.0.1:9475/openapi.json"
 
-# Add patterns to ignore beyond what's in .gitignore.
-# These use the .gitignore pattern format.
+# Excluded from BOTH the file tree and file contents (even if tracked by Git).
 $additionalIgnorePatterns = @(
     ".sqlx/"
     "*.log"
     "media_dir/"
+    ".kotlin/"
+)
+
+# Visible in the file tree, but skipped when reading file contents from copied folders.
+$contentOnlyIgnorePatterns = @(
+    "package-lock.json"
+    "Cargo.lock"
+    "*.jar"
+    "*.png"
+    "*.webp"
+    "*.ico"
+    "*.ttf"
+    "*.bin"
+    "*.avif"
+    "*.jxl"
 )
 # --- End of Configuration ---
 
-# --- Script Initialisation ---
-try
-{
-    # Determine the project root, assuming the script is in a 'scripts' subdirectory.
-    $projectRoot = Get-Location
-    Set-Location $projectRoot
-
-    Write-Host "Project root set to: $projectRoot"
-}
-catch
-{
-    Write-Error "Error: Could not determine project root. Please run this script from a 'scripts' subdirectory of your project."
-    exit 1
-}
+$ErrorActionPreference = 'Stop'
+$projectRoot = (Get-Location).Path
+Write-Host "Project root set to: $projectRoot"
 
 # --- Helper Functions ---
 
 Function Read-YesNoPrompt($prompt, [ValidateSet('y', 'n')]$default)
 {
-    $options = switch ($default)
+    $options = if ($default -eq 'y')
     {
-        'y' {
-            '(Y/n)'
-        }
-        'n' {
-            '(y/N)'
-        }
+        '(Y/n)'
+    }
+    else
+    {
+        '(y/N)'
     }
     $response = Read-Host -Prompt "$prompt $options"
     if ( [string]::IsNullOrWhiteSpace($response))
@@ -65,24 +67,9 @@ Function Read-YesNoPrompt($prompt, [ValidateSet('y', 'n')]$default)
     return $response.ToLower()
 }
 
-Function Get-GitIgnorePatterns($rootPath)
+Function Test-PathAgainstPatterns([string]$relativePath, [string[]]$patterns)
 {
-    $gitignorePath = Join-Path $rootPath ".gitignore"
-    if (Test-Path $gitignorePath)
-    {
-        return Get-Content $gitignorePath | Where-Object { $_ -and $_ -notlike '#*' }
-    }
-    return @()
-}
-
-Function Test-PathAgainstPatterns($path, $patterns, $rootPath)
-{
-    # Get the relative path from the project root, using forward slashes for consistency.
-    $relativePath = $path.Substring($rootPath.Length).Replace('\', '/')
-    if ( $relativePath.StartsWith('/'))
-    {
-        $relativePath = $relativePath.Substring(1)
-    }
+    $normalized = $relativePath.Replace('\', '/').TrimStart('/')
 
     foreach ($rawPattern in $patterns)
     {
@@ -92,168 +79,198 @@ Function Test-PathAgainstPatterns($path, $patterns, $rootPath)
             continue
         }
 
-        # Check if the gitignore pattern is rooted to the project directory (starts with '/')
         $isRooted = $pattern.StartsWith('/')
-
-        # Prepare the core of the pattern for regex conversion.
-        # This removes the special gitignore slashes.
         $corePattern = $pattern.TrimStart('/').TrimEnd('/')
-
-        # Convert the core pattern into a regex, escaping special characters
-        # and then translating the wildcards.
         $regex = [regex]::Escape($corePattern).Replace('\*', '.*').Replace('\?', '.')
 
-        # Build the final regex based on whether the pattern is rooted or not.
-        $finalRegex = ""
-        if ($isRooted)
+        $finalRegex = if ($isRooted)
         {
-            # The pattern is rooted, so it MUST match from the start of the path.
-            # It should match the pattern itself, followed by the end of the line ($) or a slash (/).
-            $finalRegex = '^' + $regex + '($|/)'
+            '^' + $regex + '($|/)'
         }
         else
         {
-            # The pattern can be anywhere. It must be a complete path segment.
-            # This means it's preceded by the start of the line or a slash,
-            # and followed by the end of the line or a slash.
-            $finalRegex = '(^|/)' + $regex + '($|/)'
+            '(^|/)' + $regex + '($|/)'
         }
 
-        if ($relativePath -match $finalRegex)
+        if ($normalized -match $finalRegex)
         {
-            # A match was found, so this path should be ignored.
             return $true
         }
     }
 
-    # If no patterns matched, the path should not be ignored.
     return $false
 }
 
-Function Get-Tree(
-        [string]$path,
-        [string]$indent,
-        [string[]]$ignorePatterns,
-        [string]$rootPath
-)
+Function Get-RepoRelativeFiles([string]$targetDir, [string[]]$extraIgnorePatterns)
 {
-    $items = Get-ChildItem -Path $path | Sort-Object -Property { $_.PSIsContainer -eq $false }, Name
+    $rawFiles = @(git -C $targetDir -c core.quotePath=false ls-files --cached --others --exclude-standard)
+    if ($LASTEXITCODE -ne 0)
+    {
+        throw "git ls-files failed in '$targetDir'. Ensure you are inside a Git repository."
+    }
 
-    for ($i = 0; $i -lt $items.Count; $i++) {
-        $item = $items[$i]
-
-        if (Test-PathAgainstPatterns -path $item.FullName -patterns $ignorePatterns -rootPath $rootPath)
+    $results = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $rawFiles)
+    {
+        if ( [string]::IsNullOrWhiteSpace($rel))
         {
             continue
         }
 
-        $isLast = ($i -eq $items.Count - 1)
-        $marker = if ($isLast)
+        # Skip tracked files that were deleted locally in the working tree
+        $fullPath = Join-Path $targetDir ($rel -replace '/', '\')
+        if (-not [System.IO.File]::Exists($fullPath))
         {
-            "\-- "
+            continue
         }
-        else
-        {
-            "+-- "
-        }
-        $output = "$indent$marker$( $item.Name )"
-        $output
 
-        if ($item.PSIsContainer)
+        if (Test-PathAgainstPatterns -relativePath $rel -patterns $extraIgnorePatterns)
         {
-            $newIndent = $indent + $( if ($isLast)
+            continue
+        }
+
+        $results.Add($rel)
+    }
+
+    return $results
+}
+
+Function Format-FileTree([string[]]$relativePaths)
+{
+    $rootNode = @{ }
+    foreach ($rel in $relativePaths)
+    {
+        $parts = $rel -split '/'
+        $curr = $rootNode
+        for ($i = 0; $i -lt $parts.Count; $i++)
+        {
+            $part = $parts[$i]
+            $isFile = ($i -eq $parts.Count - 1)
+            if ($isFile)
             {
-                "    "
+                if (-not $curr.ContainsKey($part))
+                {
+                    $curr[$part] = $null
+                }
             }
             else
             {
-                "|   "
-            } )
-            Get-Tree -path $item.FullName -indent $newIndent -ignorePatterns $ignorePatterns -rootPath $rootPath
+                if (-not $curr.ContainsKey($part) -or $null -eq $curr[$part])
+                {
+                    $curr[$part] = @{ }
+                }
+                $curr = $curr[$part]
+            }
         }
     }
-}
 
+    $lines = New-Object System.Collections.Generic.List[string]
+
+    function Walk-Tree([hashtable]$node, [string]$indent)
+    {
+        # Directories first, then files, sorted alphabetically
+        $keys = @($node.Keys | Sort-Object -Property @{ Expression = { $null -eq $node[$_] } }, @{ Expression = { $_ } })
+        for ($i = 0; $i -lt $keys.Count; $i++)
+        {
+            $name = $keys[$i]
+            $isLast = ($i -eq $keys.Count - 1)
+            $marker = if ($isLast)
+            {
+                "\-- "
+            }
+            else
+            {
+                "+-- "
+            }
+            $lines.Add("$indent$marker$name")
+
+            if ($null -ne $node[$name])
+            {
+                $newIndent = $indent + $( if ($isLast)
+                {
+                    "    "
+                }
+                else
+                {
+                    "|   "
+                } )
+                Walk-Tree -node $node[$name] -indent $newIndent
+            }
+        }
+    }
+
+    Walk-Tree -node $rootNode -indent ""
+    return $lines
+}
 
 # --- Main Logic ---
 
-$ErrorActionPreference = 'Stop'
 $contextBuilder = New-Object System.Text.StringBuilder
 
-# 1. Load Ignore Patterns
-$ignorePatterns = (Get-GitIgnorePatterns -rootPath $projectRoot) + $additionalIgnorePatterns
-Write-Host "Loaded $( @($ignorePatterns).Length ) ignore patterns from .gitignore and configuration."
-
-# 2. Generate and add the ignore patterns list and the file tree
+# 1. File & Directory Structure
 if ((Read-YesNoPrompt -prompt "`nAdd folder structure?" -default 'n') -eq 'y')
 {
-    # Add the "File Structure" section
+    $files = Get-RepoRelativeFiles -targetDir $projectRoot -extraIgnorePatterns $additionalIgnorePatterns
+    $treeOutput = Format-FileTree -relativePaths $files
+
     $contextBuilder.AppendLine("## File & Directory Structure") | Out-Null
     $contextBuilder.AppendLine('```') | Out-Null
     $contextBuilder.AppendLine(".") | Out-Null
-    $treeOutput = Get-Tree -path $projectRoot -indent "" -ignorePatterns $ignorePatterns -rootPath $projectRoot
-    $contextBuilder.Append($treeOutput -join [Environment]::NewLine) | Out-Null
+    $contextBuilder.Append(($treeOutput -join [Environment]::NewLine)) | Out-Null
     $contextBuilder.AppendLine() | Out-Null
     $contextBuilder.AppendLine('```') | Out-Null
     $contextBuilder.AppendLine() | Out-Null
-    Write-Host "Added file & directory structure." -ForegroundColor Green
+    Write-Host "Added file & directory structure ($( $files.Count ) files)." -ForegroundColor Green
 }
 
 # Create a URI for the project root to be used for calculating relative paths.
-# Appending a path separator is crucial for the URI calculation to be correct.
 $baseUri = [System.Uri]([System.IO.Path]::Combine($projectRoot, " "))
+$allContentIgnorePatterns = $additionalIgnorePatterns + $contentOnlyIgnorePatterns
 
-# 3. Process files from clipboard
-if (Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue)
+# 2. Process files from clipboard
+$clipboardItems = Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue
+if ($clipboardItems)
 {
-    $clipboardItems = Get-Clipboard -Format FileDropList
     Write-Host "`nProcessing $( $clipboardItems.Count ) item(s) from the clipboard..." -ForegroundColor Yellow
-
-    # --- Nested function to handle recursive file addition ---
-    function Add-FilesInDirectory($directoryPath, $baseUri, $contextBuilder, $ignorePatterns, $projectRoot)
-    {
-        $filesInDir = Get-ChildItem -Path $directoryPath -File -Recurse
-
-        foreach ($file in $filesInDir)
-        {
-            if (Test-PathAgainstPatterns -path $file.FullName -patterns $ignorePatterns -rootPath $projectRoot) {
-                continue
-            }
-
-            $fileUri = [System.Uri]$file.FullName
-            $relativePath = [System.Uri]::UnescapeDataString($baseUri.MakeRelativeUri($fileUri).ToString())
-
-            $contextBuilder.AppendLine("## File: $relativePath") | Out-Null
-            $contextBuilder.AppendLine('```') | Out-Null
-            $contextBuilder.AppendLine((Get-Content $file.FullName -Raw)) | Out-Null
-            $contextBuilder.AppendLine('```') | Out-Null
-            $contextBuilder.AppendLine() | Out-Null
-            Write-Host "- Added: $relativePath" -ForegroundColor Green
-        }
-    }
-    # --- End of nested function ---
 
     foreach ($item in $clipboardItems)
     {
         $itemPath = $item.FullName
-        if (-not (Test-Path $itemPath)) {
+        if (-not (Test-Path -LiteralPath $itemPath))
+        {
             continue
         }
 
-        # Check for directories
-        if (Test-Path -Path $itemPath -PathType Container)
+        if (Test-Path -LiteralPath $itemPath -PathType Container)
         {
             Write-Host "`nAdding all files in directory: $( $item.Name )" -ForegroundColor Yellow
-            Add-FilesInDirectory $itemPath $baseUri $contextBuilder $ignorePatterns $projectRoot
+            $dirFiles = Get-RepoRelativeFiles -targetDir $itemPath -extraIgnorePatterns $allContentIgnorePatterns
+
+            foreach ($relInDir in $dirFiles)
+            {
+                $fullFile = Join-Path $itemPath ($relInDir -replace '/', '\')
+                $relativePath = [System.Uri]::UnescapeDataString($baseUri.MakeRelativeUri([System.Uri]$fullFile).ToString())
+
+                if (Test-PathAgainstPatterns -relativePath $relativePath -patterns $allContentIgnorePatterns)
+                {
+                    continue
+                }
+
+                $contextBuilder.AppendLine("## File: $relativePath") | Out-Null
+                $contextBuilder.AppendLine('```') | Out-Null
+                $contextBuilder.AppendLine([System.IO.File]::ReadAllText($fullFile)) | Out-Null
+                $contextBuilder.AppendLine('```') | Out-Null
+                $contextBuilder.AppendLine() | Out-Null
+                Write-Host "- Added: $relativePath" -ForegroundColor Green
+            }
         }
-        else # It's a file
+        else
         {
-            $fileUri = [System.Uri]$itemPath
-            $relativePath = [System.Uri]::UnescapeDataString($baseUri.MakeRelativeUri($fileUri).ToString())
+            $relativePath = [System.Uri]::UnescapeDataString($baseUri.MakeRelativeUri([System.Uri]$itemPath).ToString())
 
             $contextBuilder.AppendLine("## File: $relativePath") | Out-Null
             $contextBuilder.AppendLine('```') | Out-Null
-            $contextBuilder.AppendLine((Get-Content $itemPath -Raw)) | Out-Null
+            $contextBuilder.AppendLine([System.IO.File]::ReadAllText($itemPath)) | Out-Null
             $contextBuilder.AppendLine('```') | Out-Null
             $contextBuilder.AppendLine() | Out-Null
             Write-Host "Added: $( $item.Name )" -ForegroundColor Green
@@ -261,7 +278,7 @@ if (Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue)
     }
 }
 
-# 4. Add Git Diff
+# 3. Add Git Diff
 if ((Read-YesNoPrompt -prompt "`nAdd uncommitted changes (git diff)?" -default 'n') -eq 'y')
 {
     $gitDiff = git diff
@@ -269,7 +286,7 @@ if ((Read-YesNoPrompt -prompt "`nAdd uncommitted changes (git diff)?" -default '
     {
         $contextBuilder.AppendLine("## Git Diff (Uncommitted Changes)") | Out-Null
         $contextBuilder.AppendLine('```diff') | Out-Null
-        $contextBuilder.AppendLine($gitDiff) | Out-Null
+        $contextBuilder.AppendLine(($gitDiff -join [Environment]::NewLine)) | Out-Null
         $contextBuilder.AppendLine('```') | Out-Null
         $contextBuilder.AppendLine() | Out-Null
         Write-Host "Added git diff." -ForegroundColor Green
@@ -281,7 +298,5 @@ if ((Read-YesNoPrompt -prompt "`nAdd uncommitted changes (git diff)?" -default '
 }
 
 # --- Finalisation ---
-$finalContext = $contextBuilder.ToString()
-$finalContext | Set-Clipboard
-
-Write-Host "`n✅ Success! The context has been generated and copied to your clipboard." -ForegroundColor Cyan
+$contextBuilder.ToString() | Set-Clipboard
+Write-Host "`nSuccess! The context has been generated and copied to your clipboard." -ForegroundColor Cyan
