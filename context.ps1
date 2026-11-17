@@ -37,6 +37,9 @@ $contentOnlyIgnorePatterns = @(
     "*.avif"
     "*.jxl"
 )
+
+# Visible in the file tree, but skipped when reading file contents from copied folders if larger than this (0 = disabled).
+$maxContentBytes = 250KB
 # --- End of Configuration ---
 
 $ErrorActionPreference = 'Stop'
@@ -216,6 +219,15 @@ if ($clipboardItems)
 
                 if (Test-PathAgainstPatterns -relativePath $relativePath -patterns $allContentIgnorePatterns)
                 {
+                    continue
+                }
+
+                $fileLength = ([System.IO.FileInfo]::new($fullFile)).Length
+                if ($maxContentBytes -gt 0 -and $fileLength -gt $maxContentBytes)
+                {
+                    $fileSizeKB = [math]::Ceiling($fileLength / 1KB)
+                    $maxSizeKB = [math]::Round($maxContentBytes / 1KB)
+                    Write-Host "- Skipped ($fileSizeKB KB > $maxSizeKB KB): $relativePath" -ForegroundColor DarkYellow
                     continue
                 }
 
