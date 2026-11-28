@@ -1,0 +1,1 @@
+uv run --no-project --script "$PSScriptRoot\apply-paste.py" @args
