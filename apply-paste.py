@@ -763,10 +763,10 @@ def main() -> int:
     while True:
         selected_count = sum(1 for b in plan if b.selected)
         warnings_unselected = [b for b in plan if b.status == "WARN_PARTIAL" and not b.selected]
-        prompt = f"\n[bold]Apply {selected_count} selected file(s)?[/] [y]es / [d]iff / [s]elect"
+        prompt = f"\n[bold]Apply {selected_count} selected file(s)?[/] \\[y]es / \\[d]iff / \\[s]elect"
         if warnings_unselected:
-            prompt += " / [a]ll incl. warnings"
-        prompt += " / [N]o: "
+            prompt += " / \\[a]ll incl. warnings"
+        prompt += " / \\[N]o: "
 
         choice = console.input(prompt).strip().lower()
         if choice in {"", "n", "no", "q", "quit"}:
@@ -774,7 +774,7 @@ def main() -> int:
             return 0
         if choice in {"y", "yes"}:
             if selected_count == 0:
-                console.print("[yellow]Nothing selected. Use [s] or [a], or [N] to cancel.[/]")
+                console.print("[yellow]Nothing selected. Use \\[s] or \\[a], or \\[N] to cancel.[/]")
                 continue
             created, updated = write_selected(plan)
             console.print(
