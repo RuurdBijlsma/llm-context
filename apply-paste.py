@@ -180,7 +180,6 @@ def extract_path_from_line(line: str) -> str | None:
     backtick_candidates = [
         c for span in BACKTICK_SPAN_RE.findall(line) if (c := clean_candidate(span)) is not None
     ]
-    # Prefer paths with directory separators over bare filenames on the same line.
     for c in backtick_candidates:
         if "/" in c:
             return c
@@ -534,7 +533,7 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
                 line_ending=existing_le,
                 added_lines=added,
                 removed_lines=removed,
-                selected=(status == "UPDATE"),
+                selected=True,
             )
         )
 
@@ -645,11 +644,15 @@ def apply_selection_command(plan: list[ParsedBlock], expr: str) -> None:
             item.selected = item.index in chosen
 
 
-def write_selected(plan: list[ParsedBlock]) -> tuple[int, int]:
+def write_selected(plan: list[ParsedBlock], include_warnings: bool = True) -> tuple[int, int, int]:
     created = 0
     updated = 0
+    skipped_warnings = 0
     for item in plan:
         if not item.selected or item.resolved_path is None:
+            continue
+        if not include_warnings and item.status == "WARN_PARTIAL":
+            skipped_warnings += 1
             continue
         item.resolved_path.parent.mkdir(parents=True, exist_ok=True)
         out_text = item.content.replace("\n", item.line_ending)
@@ -658,7 +661,7 @@ def write_selected(plan: list[ParsedBlock]) -> tuple[int, int]:
             created += 1
         else:
             updated += 1
-    return created, updated
+    return created, updated, skipped_warnings
 
 
 def read_input(source: str | None) -> str:
@@ -696,12 +699,12 @@ def main() -> int:
         "-y",
         "--yes",
         action="store_true",
-        help="Apply safe NEW/UPDATE files without prompting.",
+        help="Apply selected files (including warnings) without prompting.",
     )
     parser.add_argument(
-        "--force",
+        "--no-warnings",
         action="store_true",
-        help="Include WARN_PARTIAL blocks when using --yes.",
+        help="Exclude WARN_PARTIAL blocks (use with --yes or as initial selection).",
     )
     parser.add_argument(
         "-v",
@@ -730,10 +733,10 @@ def main() -> int:
         console.print("[yellow]No markdown code blocks (``` ... ```) found in input.[/]")
         return 1
 
-    if args.force:
+    if args.no_warnings:
         for item in plan:
-            if item.status == "WARN_PARTIAL" and item.resolved_path is not None:
-                item.selected = True
+            if item.status == "WARN_PARTIAL":
+                item.selected = False
 
     render_table(plan, show_no_path=args.verbose)
 
@@ -756,37 +759,43 @@ def main() -> int:
         if selected_count == 0:
             console.print("[dim]No files selected to write.[/]")
             return 0
-        created, updated = write_selected(plan)
+        created, updated, _ = write_selected(plan, include_warnings=not args.no_warnings)
         console.print(f"[bold green]Done:[/] {created} created, {updated} updated.")
         return 0
 
     while True:
         selected_count = sum(1 for b in plan if b.selected)
-        warnings_unselected = [b for b in plan if b.status == "WARN_PARTIAL" and not b.selected]
-        prompt = f"\n[bold]Apply {selected_count} selected file(s)?[/] \\[y]es / \\[d]iff / \\[s]elect"
-        if warnings_unselected:
-            prompt += " / \\[a]ll incl. warnings"
-        prompt += " / \\[N]o: "
+        selected_warnings = sum(1 for b in plan if b.selected and b.status == "WARN_PARTIAL")
+        non_warning_selected = selected_count - selected_warnings
+
+        warn_suffix = f" [yellow](incl. {selected_warnings} warning)[/]" if selected_warnings else ""
+        prompt = f"\n[bold]Apply {selected_count} selected file(s){warn_suffix}?[/] \\[Y]es"
+        if selected_warnings:
+            prompt += " / \\[o]nly non-warnings"
+        prompt += " / \\[d]iff / \\[s]elect / \\[n]o: "
 
         choice = console.input(prompt).strip().lower()
-        if choice in {"", "n", "no", "q", "quit"}:
+        if choice in {"n", "no", "q", "quit"}:
             console.print("[dim]Cancelled. No files written.[/]")
             return 0
-        if choice in {"y", "yes"}:
+        if choice in {"", "y", "yes"}:
             if selected_count == 0:
-                console.print("[yellow]Nothing selected. Use \\[s] or \\[a], or \\[N] to cancel.[/]")
+                console.print("[yellow]Nothing selected. Use \\[s]elect or \\[n]o to cancel.[/]")
                 continue
-            created, updated = write_selected(plan)
+            created, updated, _ = write_selected(plan, include_warnings=True)
             console.print(
                 f"[bold green]Done:[/] {created} created, {updated} updated. Run [bold]git status[/] / [bold]git diff[/] to inspect."
             )
             return 0
-        if choice in {"a", "all"}:
-            for item in plan:
-                if item.status in {"NEW", "UPDATE", "WARN_PARTIAL"} and item.resolved_path is not None:
-                    item.selected = True
-            render_table(plan, show_no_path=args.verbose)
-            continue
+        if choice in {"o", "only"} and selected_warnings:
+            if non_warning_selected == 0:
+                console.print("[yellow]No non-warning files selected. Use \\[s]elect or \\[n]o to cancel.[/]")
+                continue
+            created, updated, skipped_w = write_selected(plan, include_warnings=False)
+            console.print(
+                f"[bold green]Done:[/] {created} created, {updated} updated ({skipped_w} warning skipped). Run [bold]git status[/] / [bold]git diff[/] to inspect."
+            )
+            return 0
         if choice in {"d", "diff"}:
             print_diffs(plan)
             continue
