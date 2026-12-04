@@ -6,7 +6,13 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+$PrintDir   = "$env:USERPROFILE\Documents\3D printing"
 $ProcessDir = "$env:APPDATA\Creality\Creality Print\7.3\user\9164085783\process"
+
+if (-not (Test-Path $PrintDir)) {
+    New-Item -ItemType Directory -Path $PrintDir -Force | Out-Null
+}
 
 $StripKeys = @(
     'machine_start_gcode', 'machine_end_gcode', 'change_filament_gcode',
@@ -16,11 +22,18 @@ $StripKeys = @(
     'small_area_infill_flow_compensation_model', 'wiping_volumes_extruders'
 )
 
+$PromptHeader = @"
+Creality Print 7.3 (Creality K2 Pro Combo) project_settings.config.
+If you suggest setting changes, reply with a JSON code block containing ONLY the keys to change: use flat string values for process settings (e.g. {"outer_wall_speed": "70", "brim_type": "no_brim"}), and keep the full 8-element array if changing a per-slot filament setting. I have a script that merges your JSON overrides directly into my .3mf.
+
+"@
+
 function Show-Help {
     Write-Host ""
     Write-Host "k2-context.ps1 - Creality Print <-> AI Clipboard Bridge" -ForegroundColor Cyan
+    Write-Host "Default folder: $PrintDir" -ForegroundColor DarkGray
     Write-Host "-------------------------------------------------------" -ForegroundColor DarkGray
-    Write-Host "  k2-context grab [file.3mf | preset]   Copy clean settings JSON to clipboard (default: newest .3mf)"
+    Write-Host "  k2-context grab [file.3mf | preset]   Copy AI-ready settings JSON to clipboard (newest .3mf in 3D printing)"
     Write-Host "  k2-context patch [file.3mf]           Merge clipboard JSON into <file>_tuned.3mf (no restart needed!)"
     Write-Host "  k2-context apply <PresetName>         Save clipboard JSON as a User preset (close Creality Print first)"
     Write-Host ""
@@ -28,9 +41,11 @@ function Show-Help {
 
 function Get-Latest3mf([string]$PathArg) {
     if ($PathArg -and (Test-Path $PathArg)) { return (Resolve-Path $PathArg).Path }
-    $candidates = Get-ChildItem -Path (Get-Location), "$env:USERPROFILE\Desktop", "$env:USERPROFILE\Documents", "$env:USERPROFILE\Downloads" -Filter '*.3mf' -ErrorAction SilentlyContinue |
+    $candidates = Get-ChildItem -Path $PrintDir -Recurse -File -Filter '*.3mf' -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending
-    if (-not $candidates) { throw "No .3mf found. Pass a path: k2-context grab .\model.3mf" }
+    if (-not $candidates) {
+        throw "No .3mf found under '$PrintDir'. Save your .3mf there or pass a path: k2-context grab .\model.3mf"
+    }
     return $candidates[0].FullName
 }
 
@@ -65,8 +80,8 @@ switch ($Action.ToLower()) {
         foreach ($p in $obj.PSObject.Properties) {
             if ($StripKeys -notcontains $p.Name) { $clean[$p.Name] = $p.Value }
         }
-        $clean | ConvertTo-Json -Depth 10 | Set-Clipboard
-        Write-Host "Copied settings from '$(Split-Path $file -Leaf)' to clipboard." -ForegroundColor Green
+        ($PromptHeader + ($clean | ConvertTo-Json -Depth 10)) | Set-Clipboard
+        Write-Host "Copied AI-ready settings from '$file' to clipboard." -ForegroundColor Green
     }
 
     'apply' {
@@ -107,8 +122,11 @@ switch ($Action.ToLower()) {
     'patch' {
         $src = Get-Latest3mf $Target
         $clipObj = Get-ClipboardJson
-        $dest = [System.IO.Path]::ChangeExtension($src, $null).TrimEnd('.') + '_tuned.3mf'
-        Copy-Item $src $dest -Force
+
+        $dir  = Split-Path $src -Parent
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($src) -replace '_tuned$', ''
+        $dest = Join-Path $dir ($stem + '_tuned.3mf')
+        if ($src -ne $dest) { Copy-Item $src $dest -Force }
 
         $SkipMeta = @('from', 'name', 'print_settings_id', 'version', 'base_id', 'is_custom_defined', 'inherits')
 
@@ -155,7 +173,7 @@ switch ($Action.ToLower()) {
             $zip.Dispose()
         }
 
-        Write-Host "Created '$dest' with clipboard settings merged." -ForegroundColor Green
+        Write-Host "Updated '$dest' with clipboard settings." -ForegroundColor Green
     }
 
     default {
