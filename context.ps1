@@ -93,6 +93,32 @@ Function Test-PathAgainstPatterns([string]$relativePath, [string[]]$patterns)
     return $false
 }
 
+Function ConvertTo-GitExcludePathspecs([string[]]$patterns)
+{
+    $pathspecs = New-Object System.Collections.Generic.List[string]
+    foreach ($rawPattern in $patterns)
+    {
+        $pattern = $rawPattern.Trim()
+        if ([string]::IsNullOrWhiteSpace($pattern) -or $pattern.StartsWith('#'))
+        {
+            continue
+        }
+
+        $isRooted = $pattern.StartsWith('/')
+        $isDir = $pattern.EndsWith('/')
+        $corePattern = $pattern.TrimStart('/').TrimEnd('/')
+        if ([string]::IsNullOrWhiteSpace($corePattern))
+        {
+            continue
+        }
+
+        $prefix = if ($isRooted) { '' } else { '**/' }
+        $suffix = if ($isDir) { '/**' } else { '' }
+        $pathspecs.Add(":(exclude,glob)$prefix$corePattern$suffix")
+    }
+    return $pathspecs.ToArray()
+}
+
 Function Get-RepoRelativeFiles([string]$targetDir, [string[]]$extraIgnorePatterns)
 {
     $rawFiles = @(git -C $targetDir -c core.quotePath=false ls-files --cached --others --exclude-standard)
@@ -256,7 +282,17 @@ if ($clipboardItems)
 # 3. Add Git Diff
 if ((Read-YesNoPrompt -prompt "`nAdd uncommitted changes (git diff)?" -default 'n') -eq 'y')
 {
-    $gitDiff = git diff
+    git -C $projectRoot rev-parse --verify --quiet HEAD | Out-Null
+    $diffTarget = if ($LASTEXITCODE -eq 0) { "HEAD" } else { "--cached" }
+    $diffExcludePathspecs = @(ConvertTo-GitExcludePathspecs -patterns $allContentIgnorePatterns)
+
+    $gitArgs = @("-C", $projectRoot, "diff", $diffTarget, "--", ".") + $diffExcludePathspecs
+    $gitDiff = & git @gitArgs
+    if ($LASTEXITCODE -ne 0)
+    {
+        throw "git diff failed in '$projectRoot'."
+    }
+
     if ($gitDiff)
     {
         $contextBuilder.AppendLine("## Git Diff (Uncommitted Changes)") | Out-Null
