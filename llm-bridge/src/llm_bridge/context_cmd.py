@@ -130,14 +130,13 @@ def parse_request_lines(lines: list[str], root: Path) -> list[ContextRequest]:
 
 
 def format_file_section(
-        rel_display: str,
-        full_path: Path,
-        max_bytes: int,
-        content_ignores: tuple[str, ...],
-        start_line: int | None = None,
-        end_line: int | None = None,
+    rel_display: str,
+    full_path: Path,
+    max_bytes: int,
+    content_ignores: tuple[str, ...],
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> tuple[str | None, str | None]:
-    """Return (markdown_section, warning_note)."""
     if not full_path.exists():
         return f"## File: {rel_display} [MISSING]\n\n", f"Missing: {rel_display}"
     if full_path.is_dir():
@@ -272,22 +271,23 @@ def run_git_status_section(root: Path) -> str:
     res = run_git(["status", "--short"], root)
     if res is None or res.returncode != 0:
         return "## Git Status [ERROR]\n\n"
-    body = res.stdout.strip() or "(clean working tree)"
-    return f"## Git Status\n```\n{body}\n```\n\n"
+    body = (res.stdout.strip() or "(clean working tree)") + "\n"
+    fence = choose_fence(body)
+    return f"## Git Status\n{fence}\n{body}{fence}\n\n"
 
 
 def build_tree_section(
-        root: Path,
-        subdir: str | None = None,
-        max_depth: int | None = None,
-        content_ignores: tuple[str, ...] = DEFAULT_CONTENT_ONLY_IGNORES,
-        max_bytes: int = DEFAULT_MAX_CONTENT_BYTES,
+    root: Path,
+    subdir: str | None = None,
+    max_depth: int | None = None,
+    content_ignores: tuple[str, ...] = DEFAULT_CONTENT_ONLY_IGNORES,
+    max_bytes: int = DEFAULT_MAX_CONTENT_BYTES,
 ) -> tuple[str, int]:
     target = (root / subdir).resolve() if subdir else root
     if not target.is_dir():
         return f"## File & Directory Structure ({subdir}) [MISSING DIRECTORY]\n\n", 0
 
-    rel_files = list_repo_files(target)
+    rel_files = list_repo_files(target, ignore_root=root)
     entries = inspect_tree_entries(target, rel_files, content_ignores=content_ignores, max_content_bytes=max_bytes)
     tree_lines = format_file_tree(entries, max_depth=max_depth)
     heading = f"## File & Directory Structure ({subdir})" if subdir else "## File & Directory Structure"
@@ -298,9 +298,9 @@ def build_tree_section(
 
 
 def resolve_requests_to_markdown(
-        requests: list[ContextRequest],
-        root: Path,
-        max_bytes: int = DEFAULT_MAX_CONTENT_BYTES,
+    requests: list[ContextRequest],
+    root: Path,
+    max_bytes: int = DEFAULT_MAX_CONTENT_BYTES,
 ) -> tuple[str, int, list[str]]:
     content_ignores = DEFAULT_ADDITIONAL_IGNORES + load_llmignore(root) + DEFAULT_CONTENT_ONLY_IGNORES
     chunks: list[str] = []
@@ -375,7 +375,7 @@ def resolve_requests_to_markdown(
                 warnings.append(f"Missing: {req.raw}")
                 chunks.append(f"## File: {req.raw} [MISSING]\n\n")
             elif full.is_dir():
-                dir_files = list_repo_files(full)
+                dir_files = list_repo_files(full, ignore_root=root)
                 if not dir_files:
                     warnings.append(f"Empty directory: {req.raw}")
                 for rel in dir_files:
@@ -398,13 +398,13 @@ def finish_copy(text: str, label: str, warnings: list[str]) -> int:
 
 
 def cmd_init(
-        root: Path,
-        seed_paths: list[str],
-        include_diff: bool,
-        include_agents: bool,
-        no_protocol: bool,
-        max_depth: int | None,
-        max_bytes: int,
+    root: Path,
+    seed_paths: list[str],
+    include_diff: bool,
+    include_agents: bool,
+    no_protocol: bool,
+    max_depth: int | None,
+    max_bytes: int,
 ) -> int:
     parts: list[str] = []
     warnings: list[str] = []
@@ -430,7 +430,6 @@ def cmd_init(
     parts.append(tree_sec)
     console.print(f"[green]+ Added file tree ({tree_count} files)[/]")
 
-    # Initial seed files from CLI args and/or Explorer FileDropList
     requests: list[ContextRequest] = []
     drop_paths = read_file_drop_list()
     if drop_paths:

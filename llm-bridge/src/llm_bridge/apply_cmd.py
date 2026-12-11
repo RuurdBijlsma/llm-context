@@ -1,504 +1,1004 @@
 from __future__ import annotations
 
-import fnmatch
+import difflib
 import re
-import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from rich.console import Console
+from rich.table import Table
 
-from llm_bridge.clipboard import read_file_drop_list, read_text, write_text
-from llm_bridge.protocol import PROTOCOL_PROMPT
-from llm_bridge.repo import (
-    DEFAULT_ADDITIONAL_IGNORES,
-    DEFAULT_CONTENT_ONLY_IGNORES,
-    DEFAULT_MAX_CONTENT_BYTES,
-    format_file_tree,
-    format_size,
-    git_exclude_pathspecs,
-    inspect_tree_entries,
-    is_binary_file,
-    list_repo_files,
-    load_llmignore,
-    matches_patterns,
-    run_git,
-)
+from llm_bridge.clipboard import read_text, write_text
+from llm_bridge.repo import build_repo_name_index, run_git
 
 console = Console()
 
-FENCE_LINE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-LIST_PREFIX_RE = re.compile(r"^(?:[-*•]|\d+[.)])\s+(?:\[[ xX]\]\s+)?")
-LINE_RANGE_RE = re.compile(r"^(.+?):(\d+)-(\d+)$")
-SINGLE_LINE_RE = re.compile(r"^(.+?):(\d+)$")
-DIRECTIVE_RE = re.compile(r"^(?:@?)(grep|search|diff|log|tree|status)\s*:\s*(.*)$", re.IGNORECASE)
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+BACKTICK_SPAN_RE = re.compile(r"`([^`\n]+)`")
+QUOTED_ATTR_RE = re.compile(r"""(?:file|path|title)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+UNQUOTED_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/\\.-])"
+    r"((?:\.{0,2}[/\\])?(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_.\-]+)"
+    r"(?![A-Za-z0-9_:/\\.-])"
+)
+COMMENT_PREFIX_RE = re.compile(
+    r"^\s*(?://+|#+|--+|/\*+|\*|<!--)\s*(.+?)(?:\s*\*/|\s*-->)?\s*$"
+)
+ARROW_SPLIT_RE = re.compile(r"(?:->|→)")
+EXPLICIT_FILE_HEADER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:new\s+file|update\s+file|file|path)\s*:",
+    re.IGNORECASE,
+)
+
+SEARCH_MARKER_RE = re.compile(r"^<{5,}\s*SEARCH\s*$")
+SEP_MARKER_RE = re.compile(r"^={5,}\s*$")
+REPLACE_MARKER_RE = re.compile(r"^>{5,}\s*REPLACE\s*$")
+
+NON_FILE_PROSE_LANGS = {
+    "bash",
+    "sh",
+    "zsh",
+    "shell",
+    "powershell",
+    "pwsh",
+    "ps1",
+    "cmd",
+    "bat",
+    "console",
+    "diff",
+    "patch",
+    "text",
+    "txt",
+}
+
+EXTENSIONLESS_NAMES = {
+    "Dockerfile",
+    "Makefile",
+    "Jenkinsfile",
+    "Procfile",
+    "Rakefile",
+    "Gemfile",
+    "Vagrantfile",
+    "CMakeLists.txt",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    ".env.example",
+    ".llmignore",
+}
+
+PARTIAL_MARKERS = (
+    re.compile(r"^\s*(?://|#|/\*|\*|<!--)\s*\.{3}\s*(?:existing|unchanged|rest|more|omitted|snip)", re.I),
+    re.compile(r"^\s*(?://|#)\s*(?:existing code|rest of (?:the )?file|unchanged)", re.I),
+    re.compile(r"^\s*(?://|#)\s*\.{3}\s*$"),
+    re.compile(r"^\s*/\*\s*\.{3}\s*\*/\s*$"),
+)
 
 
 @dataclass
-class ContextRequest:
-    kind: str  # "path", "line_range", "glob", "grep", "diff", "log", "tree", "status"
-    raw: str
-    arg: str = ""
-    start_line: int | None = None
-    end_line: int | None = None
+class SearchReplaceHunk:
+    search: str
+    replace: str
 
 
-def choose_fence(text: str) -> str:
-    longest = max((len(m.group(0)) for m in re.finditer(r"`{3,}", text)), default=0)
-    return "`" * max(3, longest + 1)
+@dataclass
+class ParsedBlock:
+    index: int
+    raw_path: str | None
+    resolved_path: Path | None
+    rel_display: str
+    language: str
+    mode: str  # FULL, PATCH
+    content: str
+    truncated: bool
+    status: str  # NEW, PATCH, UPDATE, SAME, WARN_PARTIAL, PATCH_FAIL, TRUNCATED, NO_PATH, AMBIGUOUS, UNSAFE
+    note: str = ""
+    error_detail: str = ""
+    hunk_count: int = 0
+    line_ending: str = "\n"
+    added_lines: int = 0
+    removed_lines: int = 0
+    selected: bool = False
 
 
-def strip_markdown_decorations(raw_line: str) -> str | None:
-    line = raw_line.strip()
-    if not line or FENCE_LINE_RE.match(line) or re.match(r"^#+\s", line):
+def clean_candidate(raw: str) -> str | None:
+    s = raw.strip().strip("`'\"*()[]{}").rstrip(".,:;!?")
+    if not s or len(s) > 240:
+        return None
+    if any(proto in s.lower() for proto in ("http://", "https://", "mailto:", "file://")):
+        return None
+    if any(ch in s for ch in ("<", ">", "|", "?", "*", "\n", "\r")):
+        return None
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if " " in s:
         return None
 
-    line = LIST_PREFIX_RE.sub("", line).strip()
-    if line.startswith("**") and line.endswith("**") and len(line) > 4:
-        line = line[2:-2].strip()
+    name = s.rsplit("/", 1)[-1]
+    if not name or name in {".", ".."}:
+        return None
 
-    # Handle `path/to/file` followed by optional prose comment
-    m_bt = re.match(r"^`([^`]+)`(?:\s|$)", line)
-    if m_bt:
-        line = m_bt.group(1).strip()
-    elif len(line) >= 2 and line[0] == line[-1] and line[0] in {'"', "'", "`"}:
-        line = line[1:-1].strip()
+    has_slash = "/" in s
+    has_ext = "." in name and not name.endswith(".") and len(name.rsplit(".", 1)[-1]) <= 12
+    if has_slash and (has_ext or name in EXTENSIONLESS_NAMES):
+        return s
+    if not has_slash and (has_ext or name in EXTENSIONLESS_NAMES):
+        return s
+    return None
 
-    return line or None
+
+def is_solely_backtick_path(line: str) -> bool:
+    s = line.strip().lstrip("#").strip()
+    if s.startswith("**") and s.endswith("**"):
+        s = s[2:-2].strip()
+    return bool(re.fullmatch(r"`[^`\n]+`", s))
 
 
-def parse_request_lines(lines: list[str], root: Path) -> list[ContextRequest]:
-    requests: list[ContextRequest] = []
-    for raw in lines:
-        cleaned = strip_markdown_decorations(raw)
-        if not cleaned:
+def extract_path_from_line(line: str) -> str | None:
+    if ARROW_SPLIT_RE.search(line):
+        right = ARROW_SPLIT_RE.split(line)[-1]
+        found = extract_path_from_line(right)
+        if found:
+            return found
+
+    backtick_candidates = [
+        c for span in BACKTICK_SPAN_RE.findall(line) if (c := clean_candidate(span)) is not None
+    ]
+    for c in backtick_candidates:
+        if "/" in c:
+            return c
+    if backtick_candidates:
+        return backtick_candidates[0]
+
+    for m in UNQUOTED_PATH_RE.findall(line):
+        c = clean_candidate(m)
+        if c:
+            return c
+
+    if ":" in line:
+        after_colon = line.split(":", 1)[1].strip().split()
+        if len(after_colon) == 1:
+            c = clean_candidate(after_colon[0])
+            if c:
+                return c
+
+    return None
+
+
+def extract_path_for_block(
+    info_string: str,
+    language: str,
+    preceding_lines: list[str],
+    content_lines: list[str],
+) -> str | None:
+    # 1. Fence info string: ```kotlin:app/src/Foo.kt or ```ts title="src/app.ts"
+    attr_match = QUOTED_ATTR_RE.search(info_string)
+    if attr_match:
+        c = clean_candidate(attr_match.group(1))
+        if c:
+            return c
+
+    if ":" in info_string:
+        _, maybe_path = info_string.split(":", 1)
+        c = clean_candidate(maybe_path.strip().split()[0] if maybe_path.strip() else "")
+        if c and "/" in c:
+            return c
+
+    for token in info_string.strip().split()[1:]:
+        c = clean_candidate(token)
+        if c and "/" in c:
+            return c
+
+    # 2. Preceding prose lines (up to 3 non-empty lines, stopping at horizontal rules)
+    is_non_file_lang = language.lower() in NON_FILE_PROSE_LANGS
+    checked_non_empty = 0
+    for line in reversed(preceding_lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped in {"---", "***", "___"}:
+            break
+
+        # Prevent command/shell/diff blocks from grabbing incidental prose filenames
+        if is_non_file_lang and not (
+            EXPLICIT_FILE_HEADER_RE.match(stripped) or is_solely_backtick_path(stripped)
+        ):
+            checked_non_empty += 1
+            if checked_non_empty >= 3:
+                break
             continue
 
-        m_dir = DIRECTIVE_RE.match(cleaned)
-        if m_dir:
-            kind = m_dir.group(1).lower()
-            if kind == "search":
-                kind = "grep"
-            requests.append(ContextRequest(kind=kind, raw=cleaned, arg=m_dir.group(2).strip()))
-            continue
+        found = extract_path_from_line(stripped)
+        if found:
+            return found
 
-        # Check literal path first (in case filename has weird chars)
-        norm = cleaned.replace("\\", "/").lstrip("./") if not Path(cleaned).is_absolute() else cleaned
-        candidate_path = Path(norm) if Path(norm).is_absolute() else (root / norm)
-        if candidate_path.exists():
-            requests.append(ContextRequest(kind="path", raw=cleaned, arg=norm))
-            continue
+        checked_non_empty += 1
+        if checked_non_empty >= 3:
+            break
 
-        # Check :start-end or :line
-        m_range = LINE_RANGE_RE.match(cleaned)
-        if m_range:
-            p_str = m_range.group(1).replace("\\", "/")
-            s_ln, e_ln = int(m_range.group(2)), int(m_range.group(3))
-            requests.append(
-                ContextRequest(
-                    kind="line_range",
-                    raw=cleaned,
-                    arg=p_str,
-                    start_line=min(s_ln, e_ln),
-                    end_line=max(s_ln, e_ln),
-                )
-            )
-            continue
+    # 3. First non-empty comment line inside code block
+    if not is_non_file_lang:
+        for line in content_lines[:2]:
+            if not line.strip():
+                continue
+            m = COMMENT_PREFIX_RE.match(line)
+            if m:
+                c = clean_candidate(m.group(1))
+                if c and "/" in c:
+                    return c
+            break
 
-        m_single = SINGLE_LINE_RE.match(cleaned)
-        if m_single:
-            p_str = m_single.group(1).replace("\\", "/")
-            ln = int(m_single.group(2))
-            requests.append(
-                ContextRequest(
-                    kind="line_range",
-                    raw=cleaned,
-                    arg=p_str,
-                    start_line=max(1, ln - 25),
-                    end_line=ln + 25,
-                )
-            )
-            continue
-
-        if any(ch in cleaned for ch in ("*", "?", "[")):
-            requests.append(ContextRequest(kind="glob", raw=cleaned, arg=cleaned.replace("\\", "/")))
-            continue
-
-        requests.append(ContextRequest(kind="path", raw=cleaned, arg=norm))
-
-    return requests
+    return None
 
 
-def format_file_section(
-        rel_display: str,
-        full_path: Path,
-        max_bytes: int,
-        content_ignores: tuple[str, ...],
-        start_line: int | None = None,
-        end_line: int | None = None,
-) -> tuple[str | None, str | None]:
-    """Return (markdown_section, warning_note)."""
-    if not full_path.exists():
-        return f"## File: {rel_display} [MISSING]\n\n", f"Missing: {rel_display}"
-    if full_path.is_dir():
-        return None, None
+def parse_markdown_blocks(text: str) -> list[tuple[str, list[str], list[str], bool]]:
+    lines = text.splitlines()
+    blocks: list[tuple[str, list[str], list[str], bool]] = []
 
-    if matches_patterns(rel_display, content_ignores):
-        return f"## File: {rel_display} [SKIPPED: ignored pattern]\n\n", f"Skipped (ignored): {rel_display}"
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    info_string = ""
+    preceding_lines: list[str] = []
+    content_lines: list[str] = []
+    prose_since_last_block: list[str] = []
 
-    if is_binary_file(full_path):
-        size = full_path.stat().st_size
-        return f"## File: {rel_display} [SKIPPED: binary file ({format_size(size)})]\n\n", f"Skipped (binary): {rel_display}"
-
-    size = full_path.stat().st_size
-    if start_line is None and size > max_bytes:
-        return (
-            f"## File: {rel_display} [SKIPPED: {format_size(size)} > {format_size(max_bytes)} limit; request with `{rel_display}:1-200`]\n\n",
-            f"Skipped ({format_size(size)} > {format_size(max_bytes)}): {rel_display}",
-        )
-
-    text = full_path.read_text(encoding="utf-8", errors="replace")
-    if start_line is not None and end_line is not None:
-        all_lines = text.splitlines()
-        total = len(all_lines)
-        s = max(1, start_line)
-        e = min(total, end_line)
-        sliced = all_lines[s - 1 : e]
-        body = "\n".join(sliced)
-        if body and not body.endswith("\n"):
-            body += "\n"
-        header = f"## File: {rel_display} (lines {s}-{e} of {total})"
-    else:
-        total = len(text.splitlines())
-        body = text if (not text or text.endswith("\n")) else text + "\n"
-        header = f"## File: {rel_display} ({total} lines)"
-
-    fence = choose_fence(body)
-    return f"{header}\n{fence}\n{body}{fence}\n\n", None
-
-
-def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_matches: int = 60) -> str:
-    if not pattern:
-        return "## Grep: [EMPTY PATTERN]\n\n"
-
-    # Prefer ripgrep if available, otherwise git grep
-    rg_cmd = ["rg", "-n", "--no-heading", "--color=never", "-m", str(max_matches), "--", pattern]
-    if path_scope:
-        rg_cmd.append(path_scope)
-
-    res = None
-    try:
-        res = subprocess.run(
-            rg_cmd,
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except FileNotFoundError:
-        res = None
-
-    if res is None:
-        git_args = ["grep", "-n", "-I", "--", pattern]
-        if path_scope:
-            git_args.append(path_scope)
-        res = run_git(git_args, root)
-
-    if res is None:
-        return f"## Grep: `{pattern}` [ERROR: neither rg nor git available]\n\n"
-
-    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
-    if not lines:
-        return f"## Grep: `{pattern}`\nNo matches found.\n\n"
-
-    truncated_note = ""
-    if len(lines) > max_matches:
-        lines = lines[:max_matches]
-        truncated_note = f"\n... (truncated to {max_matches} matches)"
-
-    body = "\n".join(lines) + truncated_note + "\n"
-    fence = choose_fence(body)
-    return f"## Grep: `{pattern}` ({len(lines)} matches)\n{fence}\n{body}{fence}\n\n"
-
-
-def run_git_diff_section(root: Path, target_arg: str = "", content_ignores: tuple[str, ...] = ()) -> str:
-    target = target_arg.strip()
-    if target.lower() in {"staged", "cached"}:
-        diff_args = ["diff", "--cached"]
-        label = "staged"
-    elif target:
-        diff_args = ["diff", target]
-        label = target
-    else:
-        head_check = run_git(["rev-parse", "--verify", "--quiet", "HEAD"], root)
-        if head_check is not None and head_check.returncode == 0:
-            diff_args = ["diff", "HEAD"]
-            label = "uncommitted"
+    for line in lines:
+        if not in_fence:
+            m = FENCE_OPEN_RE.match(line)
+            if m:
+                fence = m.group(1)
+                fence_char = fence[0]
+                fence_len = len(fence)
+                info_string = m.group(2).strip()
+                if fence_char == "`" and "`" in info_string:
+                    prose_since_last_block.append(line)
+                    continue
+                in_fence = True
+                preceding_lines = prose_since_last_block[-6:]
+                content_lines = []
+            else:
+                prose_since_last_block.append(line)
         else:
-            diff_args = ["diff", "--cached"]
-            label = "staged"
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and set(stripped.rstrip()) == {fence_char}
+            ):
+                blocks.append((info_string, preceding_lines, content_lines, False))
+                in_fence = False
+                prose_since_last_block = []
+            else:
+                content_lines.append(line)
 
-    excludes = git_exclude_pathspecs(DEFAULT_ADDITIONAL_IGNORES + load_llmignore(root) + content_ignores)
-    res = run_git([*diff_args, "--", ".", *excludes], root)
-    if res is None or res.returncode != 0:
-        err = res.stderr.strip() if res else "git not available"
-        return f"## Git Diff ({label}) [ERROR: {err}]\n\n"
+    if in_fence:
+        blocks.append((info_string, preceding_lines, content_lines, True))
 
-    diff_text = res.stdout
-    if not diff_text.strip():
-        return f"## Git Diff ({label})\nNo changes.\n\n"
-
-    fence = choose_fence(diff_text)
-    body = diff_text if diff_text.endswith("\n") else diff_text + "\n"
-    return f"## Git Diff ({label})\n{fence}diff\n{body}{fence}\n\n"
-
-
-def run_git_log_section(root: Path, count_arg: str = "") -> str:
-    try:
-        n = max(1, min(50, int(count_arg.strip()))) if count_arg.strip() else 10
-    except ValueError:
-        n = 10
-    res = run_git(["log", f"-n{n}", "--oneline", "--decorate"], root)
-    if res is None or res.returncode != 0:
-        return "## Git Log [ERROR]\n\n"
-    body = res.stdout if res.stdout.endswith("\n") else res.stdout + "\n"
-    fence = choose_fence(body)
-    return f"## Git Log (last {n})\n{fence}\n{body}{fence}\n\n"
+    return blocks
 
 
-def run_git_status_section(root: Path) -> str:
-    res = run_git(["status", "--short"], root)
-    if res is None or res.returncode != 0:
-        return "## Git Status [ERROR]\n\n"
-    body = res.stdout.strip() or "(clean working tree)"
-    return f"## Git Status\n```\n{body}\n```\n\n"
+def detect_line_ending(raw_bytes: bytes) -> str:
+    crlf = raw_bytes.count(b"\r\n")
+    lf = raw_bytes.count(b"\n") - crlf
+    return "\r\n" if crlf > lf else "\n"
 
 
-def build_tree_section(
-        root: Path,
-        subdir: str | None = None,
-        max_depth: int | None = None,
-        content_ignores: tuple[str, ...] = DEFAULT_CONTENT_ONLY_IGNORES,
-        max_bytes: int = DEFAULT_MAX_CONTENT_BYTES,
-) -> tuple[str, int]:
-    target = (root / subdir).resolve() if subdir else root
-    if not target.is_dir():
-        return f"## File & Directory Structure ({subdir}) [MISSING DIRECTORY]\n\n", 0
-
-    rel_files = list_repo_files(target)
-    entries = inspect_tree_entries(target, rel_files, content_ignores=content_ignores, max_content_bytes=max_bytes)
-    tree_lines = format_file_tree(entries, max_depth=max_depth)
-    heading = f"## File & Directory Structure ({subdir})" if subdir else "## File & Directory Structure"
-    header_root = subdir.rstrip("/") if subdir else "."
-    body = "\n".join([header_root, *tree_lines]) + "\n"
-    fence = choose_fence(body)
-    return f"{heading}\n{fence}\n{body}{fence}\n\n", len(entries)
+def has_partial_markers(content: str) -> bool:
+    return any(any(pat.match(line) for pat in PARTIAL_MARKERS) for line in content.splitlines())
 
 
-def resolve_requests_to_markdown(
-        requests: list[ContextRequest],
-        root: Path,
-        max_bytes: int = DEFAULT_MAX_CONTENT_BYTES,
-) -> tuple[str, int, list[str]]:
-    content_ignores = DEFAULT_ADDITIONAL_IGNORES + load_llmignore(root) + DEFAULT_CONTENT_ONLY_IGNORES
-    chunks: list[str] = []
-    warnings: list[str] = []
-    seen_files: set[tuple[Path, int | None, int | None]] = set()
-    file_count = 0
+def contains_search_replace(content_lines: list[str]) -> bool:
+    return any(SEARCH_MARKER_RE.match(ln) for ln in content_lines)
 
-    all_repo_files: list[str] | None = None
 
-    def get_repo_files() -> list[str]:
-        nonlocal all_repo_files
-        if all_repo_files is None:
-            all_repo_files = list_repo_files(root)
-        return all_repo_files
+def parse_search_replace_hunks(content_lines: list[str]) -> tuple[list[SearchReplaceHunk], str | None]:
+    hunks: list[SearchReplaceHunk] = []
+    state = "OUTSIDE"
+    search_buf: list[str] = []
+    replace_buf: list[str] = []
+    stray_lines: list[str] = []
 
-    def add_file(full_path: Path, start_ln: int | None = None, end_ln: int | None = None) -> None:
-        nonlocal file_count
-        resolved = full_path.resolve()
-        key = (resolved, start_ln, end_ln)
-        if key in seen_files:
-            return
-        seen_files.add(key)
+    for ln in content_lines:
+        if state == "OUTSIDE":
+            if SEARCH_MARKER_RE.match(ln):
+                state = "SEARCH"
+                search_buf = []
+            elif SEP_MARKER_RE.match(ln) or REPLACE_MARKER_RE.match(ln):
+                return [], f"Unexpected marker `{ln.strip()}` outside SEARCH block."
+            elif ln.strip():
+                stray_lines.append(ln)
+        elif state == "SEARCH":
+            if SEP_MARKER_RE.match(ln):
+                state = "REPLACE"
+                replace_buf = []
+            elif SEARCH_MARKER_RE.match(ln) or REPLACE_MARKER_RE.match(ln):
+                return [], f"Malformed SEARCH block before `{ln.strip()}`."
+            else:
+                search_buf.append(ln)
+        elif state == "REPLACE":
+            if REPLACE_MARKER_RE.match(ln):
+                hunks.append(
+                    SearchReplaceHunk(
+                        search="\n".join(search_buf),
+                        replace="\n".join(replace_buf),
+                    )
+                )
+                state = "OUTSIDE"
+            elif SEARCH_MARKER_RE.match(ln) or SEP_MARKER_RE.match(ln):
+                return [], f"Malformed REPLACE block before `{ln.strip()}`."
+            else:
+                replace_buf.append(ln)
+
+    if state != "OUTSIDE":
+        return [], "Unclosed SEARCH/REPLACE block (missing `>>>>>>> REPLACE`)."
+    if not hunks:
+        return [], "No valid SEARCH/REPLACE hunks found."
+    if stray_lines:
+        return [], f"Unexpected non-empty text outside SEARCH/REPLACE markers ({len(stray_lines)} line(s))."
+    return hunks, None
+
+
+def find_closest_line_hint(file_text: str, search_text: str) -> str:
+    file_lines = file_text.splitlines()
+    search_lines = search_text.splitlines()
+    if not file_lines or not search_lines:
+        return ""
+
+    win = len(search_lines)
+    best_ratio = 0.0
+    best_start = 0
+    search_joined = "\n".join(ln.strip() for ln in search_lines)
+
+    step = 1 if len(file_lines) <= 1500 else 2
+    for i in range(0, max(1, len(file_lines) - win + 1), step):
+        cand_joined = "\n".join(ln.strip() for ln in file_lines[i : i + win])
+        ratio = difflib.SequenceMatcher(None, search_joined, cand_joined).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_start = i
+
+    if best_ratio < 0.45:
+        return ""
+    return f"closest region around lines {best_start + 1}-{min(len(file_lines), best_start + win)} ({int(best_ratio * 100)}% similar)"
+
+
+def apply_hunks_to_text(original_text: str, hunks: list[SearchReplaceHunk]) -> tuple[str | None, str | None]:
+    """
+    Apply SEARCH/REPLACE hunks sequentially.
+    Returns (updated_text, error_message).
+    """
+    current = original_text
+
+    for idx, hunk in enumerate(hunks, start=1):
+        if not hunk.search.strip():
+            return None, f"Hunk #{idx} has an empty SEARCH block; include unique surrounding context."
+
+        # Tier 1: Exact substring match
+        occurrences = current.count(hunk.search)
+        if occurrences == 1:
+            current = current.replace(hunk.search, hunk.replace, 1)
+            continue
+        if occurrences > 1:
+            return None, f"Hunk #{idx} SEARCH matched {occurrences} locations (ambiguous); include more surrounding context."
+
+        # Tier 2: Line-by-line trailing-whitespace-normalized match
+        cur_lines = current.splitlines()
+        search_lines = hunk.search.splitlines()
+        n = len(search_lines)
+        norm_search = [ln.rstrip() for ln in search_lines]
+        norm_cur = [ln.rstrip() for ln in cur_lines]
+
+        matches_at: list[int] = [
+            i for i in range(len(norm_cur) - n + 1) if norm_cur[i : i + n] == norm_search
+        ]
+
+        if len(matches_at) == 1:
+            pos = matches_at[0]
+            had_trailing_nl = current.endswith("\n")
+            rep_lines = hunk.replace.splitlines()
+            new_lines = cur_lines[:pos] + rep_lines + cur_lines[pos + n :]
+            current = "\n".join(new_lines) + ("\n" if had_trailing_nl else "")
+            continue
+        if len(matches_at) > 1:
+            return None, f"Hunk #{idx} SEARCH matched {len(matches_at)} locations (ambiguous); include more surrounding context."
+
+        hint = find_closest_line_hint(current, hunk.search)
+        hint_suffix = f" ({hint})" if hint else ""
+        return None, f"Hunk #{idx} SEARCH matched 0 times{hint_suffix}."
+
+    return current, None
+
+
+def count_line_delta(old_text: str, new_text: str) -> tuple[int, int]:
+    old_lines = old_text.splitlines()
+    new_lines = new_text.splitlines()
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+    added = sum(j2 - j1 for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag in {"insert", "replace"})
+    removed = sum(i2 - i1 for tag, i1, i2, j1, j2 in matcher.get_opcodes() if tag in {"delete", "replace"})
+    return added, removed
+
+
+def build_plan(text: str, root: Path) -> list[ParsedBlock]:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    raw_blocks = parse_markdown_blocks(normalized)
+    repo_index = build_repo_name_index(root)
+
+    staged_content: dict[Path, str] = {}
+    staged_le: dict[Path, str] = {}
+    last_full_idx: dict[Path, int] = {}
+    plan: list[ParsedBlock] = []
+
+    for idx, (info, preceding, content_lines, truncated) in enumerate(raw_blocks, start=1):
+        language = info.split()[0].split(":")[0] if info else ""
+        raw_path = extract_path_for_block(info, language, preceding, content_lines)
+        is_patch_mode = contains_search_replace(content_lines)
+        mode = "PATCH" if is_patch_mode else "FULL"
+        body = ("\n".join(content_lines) + "\n") if content_lines else ""
+
+        if truncated:
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=raw_path,
+                    resolved_path=None,
+                    rel_display=raw_path or "<unknown>",
+                    language=language,
+                    mode=mode,
+                    content=body,
+                    truncated=True,
+                    status="TRUNCATED",
+                    note="Unclosed code fence (AI output cut off)",
+                    error_detail=f"Code block #{idx} ({raw_path or 'unknown file'}) was truncated before closing fence.",
+                    selected=False,
+                )
+            )
+            continue
+
+        if raw_path is None:
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=None,
+                    resolved_path=None,
+                    rel_display="<no file path>",
+                    language=language,
+                    mode=mode,
+                    content=body,
+                    truncated=False,
+                    status="NO_PATH",
+                    note=f"{len(content_lines)} lines; skipped",
+                    selected=False,
+                )
+            )
+            continue
+
+        note_parts: list[str] = []
+        if "/" not in raw_path:
+            matches = repo_index.get(raw_path, [])
+            if len(matches) == 1:
+                rel_candidate = matches[0]
+                note_parts.append("resolved from repo")
+            elif len(matches) > 1:
+                plan.append(
+                    ParsedBlock(
+                        index=idx,
+                        raw_path=raw_path,
+                        resolved_path=None,
+                        rel_display=raw_path,
+                        language=language,
+                        mode=mode,
+                        content=body,
+                        truncated=False,
+                        status="AMBIGUOUS",
+                        note=f"Matches {len(matches)} files in repo",
+                        error_detail=f"Path `{raw_path}` is ambiguous ({len(matches)} matches); specify full repo-relative path.",
+                        selected=False,
+                    )
+                )
+                continue
+            else:
+                plan.append(
+                    ParsedBlock(
+                        index=idx,
+                        raw_path=raw_path,
+                        resolved_path=None,
+                        rel_display=raw_path,
+                        language=language,
+                        mode=mode,
+                        content=body,
+                        truncated=False,
+                        status="AMBIGUOUS",
+                        note="No directory given and not in repo",
+                        error_detail=f"Path `{raw_path}` not found; provide full repo-relative path for new files.",
+                        selected=False,
+                    )
+                )
+                continue
+        else:
+            rel_candidate = Path(raw_path)
 
         try:
-            rel_display = resolved.relative_to(root).as_posix()
+            target = (root / rel_candidate).resolve()
+            rel_from_root = target.relative_to(root)
         except ValueError:
-            rel_display = str(resolved)
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=raw_path,
+                    resolved_path=None,
+                    rel_display=raw_path,
+                    language=language,
+                    mode=mode,
+                    content=body,
+                    truncated=False,
+                    status="UNSAFE",
+                    note="Path escapes target directory",
+                    selected=False,
+                )
+            )
+            continue
 
-        section, warn = format_file_section(
-            rel_display,
-            resolved,
-            max_bytes=max_bytes,
-            content_ignores=content_ignores,
-            start_line=start_ln,
-            end_line=end_ln,
+        if ".git" in rel_from_root.parts:
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=raw_path,
+                    resolved_path=None,
+                    rel_display=rel_from_root.as_posix(),
+                    language=language,
+                    mode=mode,
+                    content=body,
+                    truncated=False,
+                    status="UNSAFE",
+                    note="Refusing to write inside .git",
+                    selected=False,
+                )
+            )
+            continue
+
+        rel_display = rel_from_root.as_posix()
+
+        # --- PATCH MODE (SEARCH / REPLACE) ---
+        if is_patch_mode:
+            if target not in staged_content:
+                if not target.exists():
+                    plan.append(
+                        ParsedBlock(
+                            index=idx,
+                            raw_path=raw_path,
+                            resolved_path=target,
+                            rel_display=rel_display,
+                            language=language,
+                            mode="PATCH",
+                            content="",
+                            truncated=False,
+                            status="PATCH_FAIL",
+                            note="Target file does not exist for PATCH",
+                            error_detail=f"`{rel_display}` does not exist on disk; cannot apply SEARCH/REPLACE.",
+                            selected=False,
+                        )
+                    )
+                    continue
+                raw_existing = target.read_bytes()
+                staged_le[target] = detect_line_ending(raw_existing)
+                staged_content[target] = (
+                    raw_existing.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                )
+
+            hunks, parse_err = parse_search_replace_hunks(content_lines)
+            if parse_err:
+                plan.append(
+                    ParsedBlock(
+                        index=idx,
+                        raw_path=raw_path,
+                        resolved_path=target,
+                        rel_display=rel_display,
+                        language=language,
+                        mode="PATCH",
+                        content="",
+                        truncated=False,
+                        status="PATCH_FAIL",
+                        note=parse_err,
+                        error_detail=f"In `{rel_display}`: {parse_err}",
+                        selected=False,
+                    )
+                )
+                continue
+
+            base_text = staged_content[target]
+            new_text, apply_err = apply_hunks_to_text(base_text, hunks)
+            if apply_err or new_text is None:
+                plan.append(
+                    ParsedBlock(
+                        index=idx,
+                        raw_path=raw_path,
+                        resolved_path=target,
+                        rel_display=rel_display,
+                        language=language,
+                        mode="PATCH",
+                        content="",
+                        truncated=False,
+                        status="PATCH_FAIL",
+                        note=apply_err or "Patch failed",
+                        error_detail=f"In `{rel_display}`: {apply_err}",
+                        hunk_count=len(hunks),
+                        selected=False,
+                    )
+                )
+                continue
+
+            if new_text == base_text:
+                plan.append(
+                    ParsedBlock(
+                        index=idx,
+                        raw_path=raw_path,
+                        resolved_path=target,
+                        rel_display=rel_display,
+                        language=language,
+                        mode="PATCH",
+                        content=new_text,
+                        truncated=False,
+                        status="SAME",
+                        note="Patch makes no net change",
+                        hunk_count=len(hunks),
+                        line_ending=staged_le[target],
+                        selected=False,
+                    )
+                )
+                continue
+
+            staged_content[target] = new_text
+            for prev in plan:
+                if prev.resolved_path == target and prev.selected:
+                    prev.selected = False
+                    prev.note = (prev.note + f"; merged into #{idx}").lstrip("; ")
+
+            added, removed = count_line_delta(base_text, new_text)
+            note_parts.append(f"{len(hunks)} hunk(s)")
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=raw_path,
+                    resolved_path=target,
+                    rel_display=rel_display,
+                    language=language,
+                    mode="PATCH",
+                    content=new_text,
+                    truncated=False,
+                    status="PATCH",
+                    note=", ".join(note_parts),
+                    hunk_count=len(hunks),
+                    line_ending=staged_le[target],
+                    added_lines=added,
+                    removed_lines=removed,
+                    selected=True,
+                )
+            )
+            continue
+
+        # --- FULL FILE MODE ---
+        if target in last_full_idx:
+            prev_idx = last_full_idx[target]
+            note_parts.append(f"supersedes #{prev_idx}")
+        for prev in plan:
+            if prev.resolved_path == target and prev.selected:
+                prev.selected = False
+                prev.note = (prev.note + f"; superseded by #{idx}").lstrip("; ")
+        last_full_idx[target] = idx
+
+        if not target.exists():
+            staged_content[target] = body
+            staged_le[target] = "\n"
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=raw_path,
+                    resolved_path=target,
+                    rel_display=rel_display,
+                    language=language,
+                    mode="FULL",
+                    content=body,
+                    truncated=False,
+                    status="NEW",
+                    note=", ".join(note_parts),
+                    line_ending="\n",
+                    added_lines=len(content_lines),
+                    selected=True,
+                )
+            )
+            continue
+
+        raw_existing = target.read_bytes()
+        existing_le = detect_line_ending(raw_existing)
+        existing_norm = raw_existing.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+        if existing_norm == body:
+            staged_content[target] = existing_norm
+            staged_le[target] = existing_le
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=raw_path,
+                    resolved_path=target,
+                    rel_display=rel_display,
+                    language=language,
+                    mode="FULL",
+                    content=body,
+                    truncated=False,
+                    status="SAME",
+                    note="Identical to disk",
+                    line_ending=existing_le,
+                    selected=False,
+                )
+            )
+            continue
+
+        old_lines = existing_norm.splitlines()
+        new_lines = body.splitlines()
+        added, removed = count_line_delta(existing_norm, body)
+
+        partial_reasons: list[str] = []
+        if has_partial_markers(body):
+            partial_reasons.append("contains '... existing' placeholder")
+        if len(old_lines) > 30 and len(new_lines) < len(old_lines) * 0.35:
+            partial_reasons.append(f"shrank {len(old_lines)}->{len(new_lines)} lines")
+
+        status = "WARN_PARTIAL" if partial_reasons else "UPDATE"
+        if partial_reasons:
+            note_parts.extend(partial_reasons)
+
+        staged_content[target] = body
+        staged_le[target] = existing_le
+
+        plan.append(
+            ParsedBlock(
+                index=idx,
+                raw_path=raw_path,
+                resolved_path=target,
+                rel_display=rel_display,
+                language=language,
+                mode="FULL",
+                content=body,
+                truncated=False,
+                status=status,
+                note=", ".join(note_parts),
+                line_ending=existing_le,
+                added_lines=added,
+                removed_lines=removed,
+                selected=True,
+            )
         )
-        if section:
-            chunks.append(section)
-            if warn:
-                warnings.append(warn)
-            else:
-                file_count += 1
 
-    for req in requests:
-        if req.kind == "grep":
-            chunks.append(run_safe_grep(root, req.arg))
-        elif req.kind == "diff":
-            chunks.append(run_git_diff_section(root, req.arg, DEFAULT_CONTENT_ONLY_IGNORES))
-        elif req.kind == "log":
-            chunks.append(run_git_log_section(root, req.arg))
-        elif req.kind == "status":
-            chunks.append(run_git_status_section(root))
-        elif req.kind == "tree":
-            sec, _ = build_tree_section(root, subdir=req.arg or None, max_bytes=max_bytes)
-            chunks.append(sec)
-        elif req.kind == "glob":
-            pat = req.arg.lstrip("./")
-            matched = [f for f in get_repo_files() if fnmatch.fnmatch(f, pat)]
-            if not matched:
-                warnings.append(f"Glob matched 0 files: {req.raw}")
-                chunks.append(f"## Glob: `{req.raw}` [0 MATCHES]\n\n")
-            for rel in matched:
-                add_file(root / rel)
-        elif req.kind == "line_range":
-            p = Path(req.arg)
-            full = p if p.is_absolute() else (root / p)
-            add_file(full, req.start_line, req.end_line)
-        elif req.kind == "path":
-            p = Path(req.arg)
-            full = p if p.is_absolute() else (root / p)
-            if not full.exists():
-                warnings.append(f"Missing: {req.raw}")
-                chunks.append(f"## File: {req.raw} [MISSING]\n\n")
-            elif full.is_dir():
-                dir_files = list_repo_files(full)
-                if not dir_files:
-                    warnings.append(f"Empty directory: {req.raw}")
-                for rel in dir_files:
-                    add_file(full / rel)
-            else:
-                add_file(full)
-
-    return "".join(chunks), file_count, warnings
+    return plan
 
 
-def finish_copy(text: str, label: str, warnings: list[str]) -> int:
-    write_text(text)
-    approx_tokens = max(1, (len(text) + 3) // 4)
-    for w in warnings:
-        console.print(f"[yellow]  ! {w}[/]")
-    console.print(
-        f"[bold cyan]Copied {label}[/] [dim](~{approx_tokens / 1000:.1f}k tokens, {len(text):,} chars)[/]"
-    )
-    return 0
+def render_table(plan: list[ParsedBlock], show_no_path: bool = False) -> None:
+    table = Table(show_header=True, header_style="bold", box=None, pad_edge=False)
+    table.add_column("#", style="dim", justify="right", width=3)
+    table.add_column("Use", justify="center", width=3)
+    table.add_column("Status", width=12)
+    table.add_column("File")
+    table.add_column("Lines / Δ", justify="right")
+    table.add_column("Notes", style="dim")
 
+    status_styles = {
+        "NEW": "[bold green]NEW[/]",
+        "PATCH": "[bold blue]PATCH[/]",
+        "UPDATE": "[bold cyan]UPDATE[/]",
+        "SAME": "[dim]SAME[/]",
+        "WARN_PARTIAL": "[bold yellow]PARTIAL?[/]",
+        "PATCH_FAIL": "[bold red]PATCH_FAIL[/]",
+        "TRUNCATED": "[bold red]TRUNCATED[/]",
+        "NO_PATH": "[dim]SKIPPED[/]",
+        "AMBIGUOUS": "[yellow]AMBIGUOUS[/]",
+        "UNSAFE": "[bold red]UNSAFE[/]",
+    }
 
-def cmd_init(
-        root: Path,
-        seed_paths: list[str],
-        include_diff: bool,
-        include_agents: bool,
-        no_protocol: bool,
-        max_depth: int | None,
-        max_bytes: int,
-) -> int:
-    parts: list[str] = []
-    warnings: list[str] = []
+    skipped_no_path = 0
+    for item in plan:
+        if item.status == "NO_PATH" and not show_no_path:
+            skipped_no_path += 1
+            continue
 
-    if not no_protocol:
-        parts.append(PROTOCOL_PROMPT.rstrip() + "\n\n")
-
-    agents_path = root / "AGENTS.md"
-    if include_agents and agents_path.is_file():
-        sec, warn = format_file_section(
-            "AGENTS.md",
-            agents_path,
-            max_bytes=max_bytes,
-            content_ignores=DEFAULT_CONTENT_ONLY_IGNORES,
-        )
-        if sec:
-            parts.append(sec)
-        if warn:
-            warnings.append(warn)
-        console.print("[green]+ Auto-included AGENTS.md[/]")
-
-    tree_sec, tree_count = build_tree_section(root, max_depth=max_depth, max_bytes=max_bytes)
-    parts.append(tree_sec)
-    console.print(f"[green]+ Added file tree ({tree_count} files)[/]")
-
-    # Initial seed files from CLI args and/or Explorer FileDropList
-    requests: list[ContextRequest] = []
-    drop_paths = read_file_drop_list()
-    if drop_paths:
-        console.print(f"[green]+ Found {len(drop_paths)} clipboard FileDrop item(s)[/]")
-        for p in drop_paths:
-            requests.append(ContextRequest(kind="path", raw=str(p), arg=str(p)))
-    if seed_paths:
-        requests.extend(parse_request_lines(seed_paths, root))
-
-    seed_count = 0
-    if requests:
-        seed_md, seed_count, seed_warnings = resolve_requests_to_markdown(requests, root, max_bytes=max_bytes)
-        parts.append(seed_md)
-        warnings.extend(seed_warnings)
-        console.print(f"[green]+ Added {seed_count} seed file(s)[/]")
-
-    if include_diff:
-        parts.append(run_git_diff_section(root, "", DEFAULT_CONTENT_ONLY_IGNORES))
-        console.print("[green]+ Added git diff[/]")
-
-    label = f"init context ({tree_count} tree files" + (f", {seed_count} seed files)" if seed_count else ")")
-    return finish_copy("".join(parts), label, warnings)
-
-
-def cmd_context(root: Path, raw_items: list[str], max_bytes: int) -> int:
-    requests: list[ContextRequest] = []
-
-    if raw_items:
-        requests = parse_request_lines(raw_items, root)
-    else:
-        drop_paths = read_file_drop_list()
-        if drop_paths:
-            console.print(f"[dim]Reading {len(drop_paths)} item(s) from clipboard FileDropList...[/]")
-            requests = [ContextRequest(kind="path", raw=str(p), arg=str(p)) for p in drop_paths]
+        use_mark = "[green]x[/]" if item.selected else "[dim]-[/]"
+        if item.status == "NEW":
+            delta = f"[green]+{item.added_lines}[/]"
+        elif item.status in {"PATCH", "UPDATE", "WARN_PARTIAL"}:
+            delta = f"[green]+{item.added_lines}[/] [red]-{item.removed_lines}[/]"
         else:
-            clip = read_text()
-            if not clip.strip():
-                console.print("[yellow]Clipboard is empty and no paths were passed.[/]")
+            delta = str(len(item.content.splitlines()))
+
+        table.add_row(
+            str(item.index),
+            use_mark,
+            status_styles.get(item.status, item.status),
+            item.rel_display,
+            delta,
+            item.note,
+        )
+
+    console.print(table)
+    if skipped_no_path:
+        console.print(
+            f"[dim]Ignored {skipped_no_path} non-file code block(s) (use -v to list).[/]"
+        )
+
+
+def apply_selection_command(plan: list[ParsedBlock], expr: str) -> None:
+    expr = expr.strip()
+    if not expr:
+        return
+    exclude_mode = expr.startswith("!") or expr.startswith("-")
+    raw = expr[1:] if exclude_mode else expr
+
+    chosen: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            chosen.update(range(int(a), int(b) + 1))
+        else:
+            chosen.add(int(part))
+
+    writable = {"NEW", "PATCH", "UPDATE", "WARN_PARTIAL"}
+    for item in plan:
+        if item.status not in writable or item.resolved_path is None:
+            continue
+        if exclude_mode:
+            if item.index in chosen:
+                item.selected = False
+        else:
+            item.selected = item.index in chosen
+
+
+def write_selected(plan: list[ParsedBlock], include_warnings: bool = True) -> tuple[int, int, int]:
+    created = 0
+    updated = 0
+    skipped_warnings = 0
+    for item in plan:
+        if not item.selected or item.resolved_path is None:
+            continue
+        if not include_warnings and item.status == "WARN_PARTIAL":
+            skipped_warnings += 1
+            continue
+        item.resolved_path.parent.mkdir(parents=True, exist_ok=True)
+        out_text = item.content.replace("\n", item.line_ending)
+        item.resolved_path.write_bytes(out_text.encode("utf-8"))
+        if item.status == "NEW":
+            created += 1
+        else:
+            updated += 1
+    return created, updated, skipped_warnings
+
+
+def build_error_feedback(plan: list[ParsedBlock]) -> str:
+    errors = [b for b in plan if b.error_detail]
+    lines = ["Some changes from your last response could not be applied locally:\n"]
+    for b in errors:
+        lines.append(f"- {b.error_detail}")
+    lines.append(
+        "\nPlease resend only the failed file edits (using exact SEARCH lines with a bit more context, or a complete file block)."
+    )
+    return "\n".join(lines)
+
+
+def read_input(source: str | None) -> str:
+    if source == "-":
+        return sys.stdin.read()
+    if source is not None:
+        return Path(source).read_text(encoding="utf-8", errors="replace")
+    return read_text()
+
+
+def cmd_apply(
+    root: Path,
+    source: str | None,
+    dry_run: bool,
+    yes: bool,
+    no_warnings: bool,
+    verbose: bool,
+) -> int:
+    git_status = run_git(["status", "--porcelain"], root)
+    if git_status is not None and git_status.returncode == 0 and git_status.stdout.strip():
+        console.print("[yellow]Notice: git working tree already has uncommitted changes.[/]")
+
+    raw_text = read_input(source)
+    if not raw_text.strip():
+        console.print("[yellow]Clipboard/input is empty.[/]")
+        return 1
+
+    plan = build_plan(raw_text, root)
+    if not plan:
+        console.print("[yellow]No markdown code blocks found in input.[/]")
+        return 1
+
+    if no_warnings:
+        for item in plan:
+            if item.status == "WARN_PARTIAL":
+                item.selected = False
+
+    render_table(plan, show_no_path=verbose)
+
+    error_items = [b for b in plan if b.error_detail]
+    if error_items:
+        console.print(
+            f"[bold red]{len(error_items)} block(s) had errors[/] (press [bold]e[/] to copy an error report for the AI)."
+        )
+
+    writable_any = any(b.status in {"NEW", "PATCH", "UPDATE", "WARN_PARTIAL"} for b in plan)
+    if not writable_any:
+        if error_items and not dry_run and not yes:
+            choice = console.input("\n[bold]Copy error report to clipboard for the AI?[/] \\[e] / \\[n]o: ").strip().lower()
+            if choice in {"e", "err", "error"}:
+                write_text(build_error_feedback(plan))
+                console.print("[cyan]Copied error report to clipboard.[/]")
                 return 1
-            requests = parse_request_lines(clip.splitlines(), root)
+        console.print("[dim]Nothing to write.[/]")
+        return 1 if error_items else 0
 
-    if not requests:
-        console.print("[yellow]No valid file paths or directives found.[/]")
-        return 1
+    if dry_run:
+        return 0
 
-    output, file_count, warnings = resolve_requests_to_markdown(requests, root, max_bytes=max_bytes)
-    if not output.strip():
-        console.print("[yellow]Nothing produced.[/]")
-        return 1
+    if yes:
+        selected_count = sum(1 for b in plan if b.selected)
+        if selected_count == 0:
+            console.print("[dim]No files selected to write.[/]")
+            return 0
+        created, updated, _ = write_selected(plan, include_warnings=not no_warnings)
+        console.print(f"[bold green]Done:[/] {created} created, {updated} updated.")
+        return 0
 
-    return finish_copy(output, f"{file_count} file(s) / {len(requests)} request(s)", warnings)
+    while True:
+        selected_count = sum(1 for b in plan if b.selected)
+        selected_warnings = sum(1 for b in plan if b.selected and b.status == "WARN_PARTIAL")
+        non_warning_selected = selected_count - selected_warnings
 
+        warn_suffix = f" [yellow](incl. {selected_warnings} warning)[/]" if selected_warnings else ""
+        prompt = f"\n[bold]Apply {selected_count} selected file(s){warn_suffix}?[/] \\[Y]es"
+        if selected_warnings:
+            prompt += " / \\[o]nly non-warnings"
+        prompt += " / \\[s]elect"
+        if error_items:
+            prompt += " / \\[e]rrors to clipboard"
+        prompt += " / \\[n]o: "
 
-def cmd_grep(root: Path, pattern: str, path_scope: str | None) -> int:
-    out = run_safe_grep(root, pattern, path_scope=path_scope)
-    return finish_copy(out, f"grep '{pattern}'", [])
+        choice = console.input(prompt).strip().lower()
+        if choice in {"n", "no", "q", "quit"}:
+            console.print("[dim]Cancelled. No files written.[/]")
+            return 0
+        if choice in {"", "y", "yes"}:
+            if selected_count == 0:
+                console.print("[yellow]Nothing selected. Use \\[s]elect or \\[n]o to cancel.[/]")
+                continue
+            created, updated, _ = write_selected(plan, include_warnings=True)
+            console.print(f"[bold green]Done:[/] {created} created, {updated} updated.")
+            return 0
+        if choice in {"o", "only"} and selected_warnings:
+            if non_warning_selected == 0:
+                console.print("[yellow]No non-warning files selected. Use \\[s]elect or \\[n]o to cancel.[/]")
+                continue
+            created, updated, skipped_w = write_selected(plan, include_warnings=False)
+            console.print(
+                f"[bold green]Done:[/] {created} created, {updated} updated ({skipped_w} warning skipped)."
+            )
+            return 0
+        if choice in {"e", "err", "error"} and error_items:
+            write_text(build_error_feedback(plan))
+            console.print("[cyan]Copied error report to clipboard.[/]")
+            continue
+        if choice in {"s", "select"}:
+            expr = console.input("Enter indices (e.g. '1,2,4-6' or '!3' to exclude): ")
+            try:
+                apply_selection_command(plan, expr)
+                render_table(plan, show_no_path=verbose)
+            except ValueError:
+                console.print("[red]Invalid selection format.[/]")
+            continue
 
-
-def cmd_diff(root: Path, target: str) -> int:
-    out = run_git_diff_section(root, target, DEFAULT_CONTENT_ONLY_IGNORES)
-    return finish_copy(out, "git diff", [])
-
-
-def cmd_log(root: Path, count: int) -> int:
-    out = run_git_log_section(root, str(count))
-    return finish_copy(out, f"git log ({count})", [])
-
-
-def cmd_tree(root: Path, subdir: str | None, max_depth: int | None, max_bytes: int) -> int:
-    out, count = build_tree_section(root, subdir=subdir, max_depth=max_depth, max_bytes=max_bytes)
-    return finish_copy(out, f"tree ({count} files)", [])
+        console.print("[dim]Unrecognized option.[/]")
