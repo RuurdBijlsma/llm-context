@@ -128,35 +128,39 @@ def main(argv: list[str] | None = None) -> int:
     max_bytes = max(1, args.max_kb) * 1024
     cmd = args.command
 
-    if cmd in {"init", "i"}:
-        return cmd_init(
-            root=root,
-            seed_paths=args.paths,
-            include_diff=args.diff,
-            include_agents=not args.no_agents,
-            no_protocol=args.no_protocol,
-            max_depth=args.depth,
-            max_bytes=max_bytes,
-        )
-    if cmd in {"context", "c", "ctx"}:
-        return cmd_context(root=root, raw_items=args.items, max_bytes=max_bytes)
-    if cmd in {"apply", "a"}:
-        return cmd_apply(
-            root=root,
-            source=args.source,
-            dry_run=args.dry_run,
-            yes=args.yes,
-            no_warnings=args.no_warnings,
-            verbose=args.verbose,
-        )
-    if cmd in {"grep", "g"}:
-        return cmd_grep(root=root, pattern=args.pattern, path_scope=args.path)
-    if cmd in {"diff", "d"}:
-        return cmd_diff(root=root, target=args.target)
-    if cmd == "log":
-        return cmd_log(root=root, count=args.count)
-    if cmd in {"tree", "t"}:
-        return cmd_tree(root=root, subdir=args.subdir, max_depth=args.depth, max_bytes=max_bytes)
+    try:
+        if cmd in {"init", "i"}:
+            return cmd_init(
+                root=root,
+                seed_paths=args.paths,
+                include_diff=args.diff,
+                include_agents=not args.no_agents,
+                no_protocol=args.no_protocol,
+                max_depth=args.depth,
+                max_bytes=max_bytes,
+            )
+        if cmd in {"context", "c", "ctx"}:
+            return cmd_context(root=root, raw_items=args.items, max_bytes=max_bytes)
+        if cmd in {"apply", "a"}:
+            return cmd_apply(
+                root=root,
+                source=args.source,
+                dry_run=args.dry_run,
+                yes=args.yes,
+                no_warnings=args.no_warnings,
+                verbose=args.verbose,
+            )
+        if cmd in {"grep", "g"}:
+            return cmd_grep(root=root, pattern=args.pattern, path_scope=args.path)
+        if cmd in {"diff", "d"}:
+            return cmd_diff(root=root, target=args.target)
+        if cmd == "log":
+            return cmd_log(root=root, count=args.count)
+        if cmd in {"tree", "t"}:
+            return cmd_tree(root=root, subdir=args.subdir, max_depth=args.depth, max_bytes=max_bytes)
+    except KeyboardInterrupt:
+        console.print("\n[dim]Interrupted.[/]")
+        return 130
 
     parser.print_help()
     return 1

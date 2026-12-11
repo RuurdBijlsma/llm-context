@@ -15,9 +15,10 @@ from llm_bridge.apply_cmd import (
 )
 
 
-def test_clean_candidate_allows_long_dotfiles():
+def test_clean_candidate_allows_long_dotfiles_and_extensionless():
     assert clean_candidate("llm-bridge/.python-version") == "llm-bridge/.python-version"
     assert clean_candidate(".pre-commit-config.yaml") == ".pre-commit-config.yaml"
+    assert clean_candidate("justfile") == "justfile"
     assert clean_candidate("https://example.com/a.py") is None
 
 
@@ -155,6 +156,18 @@ def test_extract_path_variants_and_prose_guard():
     assert extract_path_for_block("python", "python", ["Rename `old/a.py` -> `new/b.py`"], []) == "new/b.py"
     assert extract_path_for_block("python", "python", [], ["# File: src/from_comment.py"]) == "src/from_comment.py"
     assert extract_path_for_block("python", "python", [], ["// src/from_cpp_comment.cpp"]) == "src/from_cpp_comment.cpp"
+
+    # Explicit file header supports extensionless names and overrides incidental prose filenames
+    assert (
+        extract_path_for_block(
+            "just",
+            "just",
+            ["If sh.exe is missing, it fails.", "### File: `justfile`"],
+            ["default:"],
+        )
+        == "justfile"
+    )
+    assert extract_path_for_block("bash", "bash", ["### File: `scripts/deploy`"], ["echo hi"]) == "scripts/deploy"
 
     # Shell block should ignore incidental prose filenames unless explicitly labeled
     assert extract_path_for_block("bash", "bash", ["Run tests for src/app.py:"], ["pytest"]) is None

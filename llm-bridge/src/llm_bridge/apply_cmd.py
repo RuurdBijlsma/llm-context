@@ -54,11 +54,16 @@ NON_FILE_PROSE_LANGS = {
 EXTENSIONLESS_NAMES = {
     "Dockerfile",
     "Makefile",
+    "justfile",
+    "Justfile",
     "Jenkinsfile",
     "Procfile",
     "Rakefile",
     "Gemfile",
     "Vagrantfile",
+    "Brewfile",
+    "CODEOWNERS",
+    "LICENSE",
     "CMakeLists.txt",
     ".gitignore",
     ".gitattributes",
@@ -103,7 +108,7 @@ class ParsedBlock:
     selected: bool = False
 
 
-def clean_candidate(raw: str) -> str | None:
+def clean_candidate(raw: str, allow_extensionless: bool = False) -> str | None:
     s = raw.strip().strip("`'\"*()[]{}").rstrip(".,:;!?")
     if not s or len(s) > 240:
         return None
@@ -121,6 +126,9 @@ def clean_candidate(raw: str) -> str | None:
     if not name or name in {".", ".."}:
         return None
 
+    if allow_extensionless:
+        return s
+
     is_dotfile = name.startswith(".") and len(name) > 1
     is_git_internal = ".git" in s.split("/")
     has_ext = "." in name and not name.endswith(".") and (len(name.rsplit(".", 1)[-1]) <= 12 or is_dotfile)
@@ -136,14 +144,18 @@ def is_solely_backtick_path(line: str) -> bool:
     return bool(re.fullmatch(r"`[^`\n]+`", s))
 
 
-def extract_path_from_line(line: str) -> str | None:
+def extract_path_from_line(line: str, allow_extensionless: bool = False) -> str | None:
     if ARROW_SPLIT_RE.search(line):
         right = ARROW_SPLIT_RE.split(line)[-1]
-        found = extract_path_from_line(right)
+        found = extract_path_from_line(right, allow_extensionless=allow_extensionless)
         if found:
             return found
 
-    backtick_candidates = [c for span in BACKTICK_SPAN_RE.findall(line) if (c := clean_candidate(span)) is not None]
+    backtick_candidates = [
+        c
+        for span in BACKTICK_SPAN_RE.findall(line)
+        if (c := clean_candidate(span, allow_extensionless=allow_extensionless)) is not None
+    ]
     for c in backtick_candidates:
         if "/" in c:
             return c
@@ -151,14 +163,14 @@ def extract_path_from_line(line: str) -> str | None:
         return backtick_candidates[0]
 
     for m in UNQUOTED_PATH_RE.findall(line):
-        c = clean_candidate(m)
+        c = clean_candidate(m, allow_extensionless=allow_extensionless)
         if c:
             return c
 
     if ":" in line:
         after_colon = line.split(":", 1)[1].strip().split()
         if len(after_colon) == 1:
-            c = clean_candidate(after_colon[0])
+            c = clean_candidate(after_colon[0], allow_extensionless=allow_extensionless)
             if c:
                 return c
 
@@ -180,7 +192,7 @@ def extract_path_for_block(
     # 1. Fence info string: ```kotlin:app/src/Foo.kt or ```ts title="src/app.ts"
     attr_match = QUOTED_ATTR_RE.search(info_string)
     if attr_match:
-        c = clean_candidate(attr_match.group(1))
+        c = clean_candidate(attr_match.group(1), allow_extensionless=True)
         if c:
             return _accept_path_for_language(c, language)
 
@@ -197,28 +209,30 @@ def extract_path_for_block(
 
     # 2. Preceding prose lines (up to 3 non-empty lines, stopping at horizontal rules)
     is_non_file_lang = language.lower() in NON_FILE_PROSE_LANGS
-    checked_non_empty = 0
+    recent_non_empty: list[str] = []
     for line in reversed(preceding_lines):
         stripped = line.strip()
         if not stripped:
             continue
         if stripped in {"---", "***", "___"}:
             break
-
-        # Prevent command/shell/diff blocks from grabbing incidental prose filenames
-        if is_non_file_lang and not (EXPLICIT_FILE_HEADER_RE.match(stripped) or is_solely_backtick_path(stripped)):
-            checked_non_empty += 1
-            if checked_non_empty >= 3:
-                break
-            continue
-
-        found = extract_path_from_line(stripped)
-        if found:
-            return _accept_path_for_language(found, language)
-
-        checked_non_empty += 1
-        if checked_non_empty >= 3:
+        recent_non_empty.append(stripped)
+        if len(recent_non_empty) >= 3:
             break
+
+    # Prefer explicit file headers over incidental prose filenames
+    for stripped in recent_non_empty:
+        is_explicit = bool(EXPLICIT_FILE_HEADER_RE.match(stripped))
+        if is_explicit or is_solely_backtick_path(stripped):
+            found = extract_path_from_line(stripped, allow_extensionless=is_explicit)
+            if found:
+                return _accept_path_for_language(found, language)
+
+    if not is_non_file_lang:
+        for stripped in recent_non_empty:
+            found = extract_path_from_line(stripped)
+            if found:
+                return _accept_path_for_language(found, language)
 
     # 3. First non-empty comment line inside code block
     if not is_non_file_lang:
@@ -1230,9 +1244,14 @@ def cmd_apply(
     writable_any = any(b.status in {"NEW", "PATCH", "UPDATE", "WARN_PARTIAL"} for b in plan)
     if not writable_any:
         if error_items and not dry_run and not yes:
-            choice = (
-                console.input("\n[bold]Copy error report to clipboard for the AI?[/] \\[e] / \\[n]o: ").strip().lower()
-            )
+            try:
+                choice = (
+                    console.input("\n[bold]Copy error report to clipboard for the AI?[/] \\[e] / \\[n]o: ")
+                    .strip()
+                    .lower()
+                )
+            except EOFError:
+                choice = "n"
             if choice in {"e", "err", "error"}:
                 write_text(build_error_feedback(plan))
                 console.print("[cyan]Copied error report to clipboard.[/]")
@@ -1266,7 +1285,11 @@ def cmd_apply(
             prompt += " / \\[e]rrors to clipboard"
         prompt += " / \\[n]o: "
 
-        choice = console.input(prompt).strip().lower()
+        try:
+            choice = console.input(prompt).strip().lower()
+        except EOFError:
+            console.print("[dim]Cancelled. No files written.[/]")
+            return 0
         if choice in {"n", "no", "q", "quit"}:
             console.print("[dim]Cancelled. No files written.[/]")
             return 0
@@ -1289,7 +1312,10 @@ def cmd_apply(
             console.print("[cyan]Copied error report to clipboard.[/]")
             continue
         if choice in {"s", "select"}:
-            expr = console.input("Enter indices (e.g. '1,2,4-6' or '!3' to exclude): ")
+            try:
+                expr = console.input("Enter indices (e.g. '1,2,4-6' or '!3' to exclude): ")
+            except EOFError:
+                continue
             try:
                 apply_selection_command(plan, expr)
                 render_table(plan, show_no_path=verbose)

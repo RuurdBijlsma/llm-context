@@ -1,0 +1,45 @@
+# List available recipes
+default:
+    @just --list
+
+# Install `llm` globally in editable mode
+install:
+    uv tool install -e .
+
+# Format code with ruff
+fmt:
+    uv run ruff format .
+
+# Check formatting without modifying files
+fmt-check:
+    uv run ruff format --check .
+
+# Lint code with ruff
+lint:
+    uv run ruff check .
+
+# Auto-fix safe ruff lint issues
+lint-fix:
+    uv run ruff check --fix .
+
+# Run static type checking with ty
+typecheck:
+    uv run ty check
+
+# Check for unused/missing dependencies with deptry
+deps:
+    uv run deptry .
+
+# Run tests (pass extra pytest flags, e.g. `just test -k apply`)
+test *args:
+    uv run pytest {{args}}
+
+# Run tests with branch coverage
+cov *args:
+    uv run pytest --cov {{args}}
+
+# Format and auto-fix lint issues
+fix: fmt lint-fix
+
+# Run all quality checks and tests with coverage
+check: fmt-check lint typecheck deps cov
