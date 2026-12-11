@@ -302,8 +302,11 @@ def git_exclude_pathspecs(patterns: tuple[str, ...]) -> list[str]:
         if not core:
             continue
         prefix = "" if rooted else "**/"
-        suffix = "/**" if is_dir else ""
-        specs.append(f":(exclude,glob){prefix}{core}{suffix}")
+        if is_dir:
+            specs.append(f":(exclude,glob){prefix}{core}/**")
+        else:
+            specs.append(f":(exclude,glob){prefix}{core}")
+            specs.append(f":(exclude,glob){prefix}{core}/**")
     return specs
 
 
@@ -323,6 +326,5 @@ def rg_exclude_globs(patterns: tuple[str, ...]) -> list[str]:
             args.extend(["--glob", f"!{prefix}{core}/**"])
         else:
             args.extend(["--glob", f"!{prefix}{core}"])
-            if "/" not in core:
-                args.extend(["--glob", f"!{prefix}{core}/**"])
+            args.extend(["--glob", f"!{prefix}{core}/**"])
     return args

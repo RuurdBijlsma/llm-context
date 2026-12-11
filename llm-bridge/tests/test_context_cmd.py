@@ -75,11 +75,13 @@ def test_run_safe_grep_truncation_and_llmignore(tmp_path: Path):
     subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
     (tmp_path / ".llmignore").write_text("ignored.txt\n", encoding="utf-8")
     (tmp_path / "ignored.txt").write_text("NEEDLE_TOKEN\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("NEEDLE_TOKEN\n", encoding="utf-8")
     (tmp_path / "kept.py").write_text("NEEDLE_TOKEN\nNEEDLE_TOKEN\nNEEDLE_TOKEN\n", encoding="utf-8")
-    subprocess.run(["git", "add", "kept.py", "ignored.txt"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "add", "kept.py", "ignored.txt", "uv.lock"], cwd=tmp_path, check=True, capture_output=True)
 
     out = run_safe_grep(tmp_path, "NEEDLE_TOKEN", max_matches=2)
     assert "ignored.txt" not in out
+    assert "uv.lock" not in out
     assert "kept.py" in out
     assert "2 shown, truncated" in out
 
@@ -115,7 +117,7 @@ def test_single_line_slice_directives_and_max_bytes(tmp_path: Path):
     )
 
     reqs = parse_request_lines(
-        ["long.py:40", "huge.txt", "log: 5", "status:", "tree:"],
+        ["- `long.py`:40 — check around here", "huge.txt", "log: 5", "status:", "tree:"],
         tmp_path,
     )
     md, count, warnings = resolve_requests_to_markdown(reqs, tmp_path, max_bytes=100)

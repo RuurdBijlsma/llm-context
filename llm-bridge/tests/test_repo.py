@@ -4,6 +4,7 @@ from llm_bridge.repo import (
     RepoFileEntry,
     count_lines_fast,
     format_file_tree,
+    git_exclude_pathspecs,
     is_binary_file,
     list_repo_files,
     matches_patterns,
@@ -57,9 +58,9 @@ def test_count_lines_fast_and_binary_detection(tmp_path: Path):
     assert is_binary_file(binary)
 
 
-def test_rg_exclude_globs():
-    globs = rg_exclude_globs((".sqlx/", "/docs/", "*.log"))
-    assert globs == [
+def test_rg_exclude_globs_and_git_pathspecs():
+    patterns = (".sqlx/", "/docs/", "*.log", "/src/generated")
+    assert rg_exclude_globs(patterns) == [
         "--glob",
         "!.sqlx/**",
         "--glob",
@@ -68,4 +69,16 @@ def test_rg_exclude_globs():
         "!*.log",
         "--glob",
         "!*.log/**",
+        "--glob",
+        "!/src/generated",
+        "--glob",
+        "!/src/generated/**",
+    ]
+    assert git_exclude_pathspecs(patterns) == [
+        ":(exclude,glob)**/.sqlx/**",
+        ":(exclude,glob)docs/**",
+        ":(exclude,glob)**/*.log",
+        ":(exclude,glob)**/*.log/**",
+        ":(exclude,glob)src/generated",
+        ":(exclude,glob)src/generated/**",
     ]

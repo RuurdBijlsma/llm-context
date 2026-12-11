@@ -26,7 +26,7 @@ UNQUOTED_PATH_RE = re.compile(
 COMMENT_PREFIX_RE = re.compile(r"^\s*(?://+|#+|--+|/\*+|\*|<!--)\s*(.+?)(?:\s*\*/|\s*-->)?\s*$")
 ARROW_SPLIT_RE = re.compile(r"(?:->|→)")
 EXPLICIT_FILE_HEADER_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:new\s+file|update\s+file|file|path)\s*:",
+    r"^\s*(?:(?:#{1,6}|[-*]|\d+[.)])\s+)?(?:\*\*|__)?(?:new\s+file|update\s+file|file|path)(?:\*\*|__)?\s*:",
     re.IGNORECASE,
 )
 
@@ -199,7 +199,7 @@ def extract_path_for_block(
     if ":" in info_string:
         _, maybe_path = info_string.split(":", 1)
         c = clean_candidate(maybe_path.strip().split()[0] if maybe_path.strip() else "")
-        if c and "/" in c:
+        if c:
             return _accept_path_for_language(c, language)
 
     for token in info_string.strip().split():
@@ -241,9 +241,11 @@ def extract_path_for_block(
                 continue
             m = COMMENT_PREFIX_RE.match(line)
             if m:
-                comment_body = re.sub(r"^(?:file|path)\s*:\s*", "", m.group(1).strip(), flags=re.IGNORECASE)
+                raw_comment = m.group(1).strip()
+                has_label = bool(re.match(r"^(?:file|path)\s*:\s*", raw_comment, flags=re.IGNORECASE))
+                comment_body = re.sub(r"^(?:file|path)\s*:\s*", "", raw_comment, flags=re.IGNORECASE)
                 c = clean_candidate(comment_body)
-                if c and "/" in c:
+                if c and (has_label or "/" in c):
                     return _accept_path_for_language(c, language)
             break
 
@@ -540,10 +542,14 @@ def find_closest_line_hint(file_text: str, search_text: str) -> str:
     best_start = 0
     search_joined = "\n".join(ln.strip() for ln in search_lines)
 
+    matcher = difflib.SequenceMatcher(None, "", search_joined)
     step = 1 if len(file_lines) <= 1500 else 2
     for i in range(0, max(1, len(file_lines) - win + 1), step):
         cand_joined = "\n".join(ln.strip() for ln in file_lines[i : i + win])
-        ratio = difflib.SequenceMatcher(None, search_joined, cand_joined).ratio()
+        matcher.set_seq1(cand_joined)
+        if matcher.quick_ratio() < 0.45 or matcher.quick_ratio() <= best_ratio:
+            continue
+        ratio = matcher.ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best_start = i
@@ -1260,16 +1266,16 @@ def cmd_apply(
         return 1 if error_items else 0
 
     if dry_run:
-        return 0
+        return 1 if error_items else 0
 
     if yes:
         selected_count = sum(1 for b in plan if b.selected)
         if selected_count == 0:
             console.print("[dim]No files selected to write.[/]")
-            return 0
+            return 1 if error_items else 0
         created, updated, _ = write_selected(plan, include_warnings=not no_warnings)
         console.print(f"[bold green]Done:[/] {created} created, {updated} updated.")
-        return 0
+        return 1 if error_items else 0
 
     while True:
         selected_count = sum(1 for b in plan if b.selected)

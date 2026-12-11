@@ -58,10 +58,10 @@ def strip_markdown_decorations(raw_line: str) -> str | None:
     if line.startswith("**") and line.endswith("**") and len(line) > 4:
         line = line[2:-2].strip()
 
-    # Handle `path/to/file` followed by optional prose comment
-    m_bt = re.match(r"^`([^`]+)`(?:\s|$)", line)
+    # Handle `path/to/file` (with optional :line or :start-end) followed by optional prose comment
+    m_bt = re.match(r"^`([^`]+)`(:\d+(?:-\d+)?)?(?:\s|$)", line)
     if m_bt:
-        line = m_bt.group(1).strip()
+        line = m_bt.group(1).strip() + (m_bt.group(2) or "")
     elif len(line) >= 2 and line[0] == line[-1] and line[0] in {'"', "'", "`"}:
         line = line[1:-1].strip()
 
@@ -300,7 +300,7 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
     if not pattern:
         return "## Grep: [EMPTY PATTERN]\n\n"
 
-    ignores = DEFAULT_ADDITIONAL_IGNORES + load_llmignore(root)
+    ignores = DEFAULT_ADDITIONAL_IGNORES + DEFAULT_CONTENT_ONLY_IGNORES + load_llmignore(root)
     literal_fallback = False
 
     # Prefer ripgrep if available, otherwise git grep; fall back to fixed-string on regex parse errors

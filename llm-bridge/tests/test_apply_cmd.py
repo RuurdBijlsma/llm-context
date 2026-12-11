@@ -6,6 +6,7 @@ from llm_bridge.apply_cmd import (
     apply_selection_command,
     build_plan,
     clean_candidate,
+    cmd_apply,
     extract_path_for_block,
     html_to_markdown,
     parse_markdown_blocks,
@@ -151,10 +152,14 @@ def test_wrap_unfenced_search_replace_respects_existing_fences():
 
 def test_extract_path_variants_and_prose_guard():
     assert extract_path_for_block("python:src/app.py", "python", [], []) == "src/app.py"
+    assert extract_path_for_block("toml:pyproject.toml", "toml", [], []) == "pyproject.toml"
     assert extract_path_for_block("src/app.py", "src/app.py", [], []) == "src/app.py"
     assert extract_path_for_block('ts title="src/web/app.ts"', "ts", [], []) == "src/web/app.ts"
     assert extract_path_for_block("python", "python", ["Rename `old/a.py` -> `new/b.py`"], []) == "new/b.py"
+    assert extract_path_for_block("python", "python", ["**File**: `src/bold.py`"], []) == "src/bold.py"
+    assert extract_path_for_block("python", "python", ["- File: `src/bullet.py`"], []) == "src/bullet.py"
     assert extract_path_for_block("python", "python", [], ["# File: src/from_comment.py"]) == "src/from_comment.py"
+    assert extract_path_for_block("just", "just", [], ["# File: justfile"]) == "justfile"
     assert extract_path_for_block("python", "python", [], ["// src/from_cpp_comment.cpp"]) == "src/from_cpp_comment.cpp"
 
     # Explicit file header supports extensionless names and overrides incidental prose filenames
@@ -272,3 +277,22 @@ def test_build_plan_guards_warnings_truncation_and_new_plus_patch(tmp_path: Path
     created, updated, _ = write_selected(plan)
     assert (created, updated) == (1, 1)
     assert (tmp_path / "src" / "brand_new.py").read_text(encoding="utf-8") == "x = 1\ny = 3\n"
+
+
+def test_cmd_apply_returns_nonzero_on_errors_with_dry_run_or_yes(tmp_path: Path):
+    target = tmp_path / "src" / "ok.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("x = 1\n", encoding="utf-8")
+
+    response = tmp_path / "response.md"
+    response.write_text(
+        "### File: `src/ok.py`\n```python\nx = 2\n```\n\n"
+        "### File: `src/missing.py`\n```python\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n```\n",
+        encoding="utf-8",
+    )
+
+    assert cmd_apply(tmp_path, str(response), dry_run=True, yes=False, no_warnings=False, verbose=False) == 1
+    assert target.read_text(encoding="utf-8") == "x = 1\n"
+
+    assert cmd_apply(tmp_path, str(response), dry_run=False, yes=True, no_warnings=False, verbose=False) == 1
+    assert target.read_text(encoding="utf-8") == "x = 2\n"

@@ -152,8 +152,8 @@ def read_html_clipboard() -> str | None:
         m_end = _CF_HTML_END_RE.search(header)
         if m_start and m_end:
             start, end = int(m_start.group(1)), int(m_end.group(1))
-            if 0 <= start < end <= len(raw_bytes):
-                return raw_bytes[start:end].decode("utf-8", errors="replace")
+            if 0 <= start <= end <= len(raw_bytes):
+                return raw_bytes[start:end].decode("utf-8", errors="replace") or None
 
         return raw_bytes.decode("utf-8", errors="replace")
     finally:
