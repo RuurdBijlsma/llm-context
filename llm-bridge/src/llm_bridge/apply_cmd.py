@@ -23,9 +23,7 @@ UNQUOTED_PATH_RE = re.compile(
     r"((?:\.{0,2}[/\\])?(?:[A-Za-z0-9_.\-]+[/\\])+[A-Za-z0-9_.\-]+)"
     r"(?![A-Za-z0-9_:/\\.-])"
 )
-COMMENT_PREFIX_RE = re.compile(
-    r"^\s*(?://+|#+|--+|/\*+|\*|<!--)\s*(.+?)(?:\s*\*/|\s*-->)?\s*$"
-)
+COMMENT_PREFIX_RE = re.compile(r"^\s*(?://+|#+|--+|/\*+|\*|<!--)\s*(.+?)(?:\s*\*/|\s*-->)?\s*$")
 ARROW_SPLIT_RE = re.compile(r"(?:->|→)")
 EXPLICIT_FILE_HEADER_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:new\s+file|update\s+file|file|path)\s*:",
@@ -144,9 +142,7 @@ def extract_path_from_line(line: str) -> str | None:
         if found:
             return found
 
-    backtick_candidates = [
-        c for span in BACKTICK_SPAN_RE.findall(line) if (c := clean_candidate(span)) is not None
-    ]
+    backtick_candidates = [c for span in BACKTICK_SPAN_RE.findall(line) if (c := clean_candidate(span)) is not None]
     for c in backtick_candidates:
         if "/" in c:
             return c
@@ -209,9 +205,7 @@ def extract_path_for_block(
             break
 
         # Prevent command/shell/diff blocks from grabbing incidental prose filenames
-        if is_non_file_lang and not (
-            EXPLICIT_FILE_HEADER_RE.match(stripped) or is_solely_backtick_path(stripped)
-        ):
+        if is_non_file_lang and not (EXPLICIT_FILE_HEADER_RE.match(stripped) or is_solely_backtick_path(stripped)):
             checked_non_empty += 1
             if checked_non_empty >= 3:
                 break
@@ -232,9 +226,7 @@ def extract_path_for_block(
                 continue
             m = COMMENT_PREFIX_RE.match(line)
             if m:
-                comment_body = re.sub(
-                    r"^(?:file|path)\s*:\s*", "", m.group(1).strip(), flags=re.IGNORECASE
-                )
+                comment_body = re.sub(r"^(?:file|path)\s*:\s*", "", m.group(1).strip(), flags=re.IGNORECASE)
                 c = clean_candidate(comment_body)
                 if c and "/" in c:
                     return _accept_path_for_language(c, language)
@@ -274,11 +266,7 @@ def parse_markdown_blocks(text: str) -> list[tuple[str, list[str], list[str], bo
         else:
             stripped = line.lstrip(" ")
             indent = len(line) - len(stripped)
-            if (
-                indent <= 3
-                and stripped.startswith(fence_char * fence_len)
-                and set(stripped.rstrip()) == {fence_char}
-            ):
+            if indent <= 3 and stripped.startswith(fence_char * fence_len) and set(stripped.rstrip()) == {fence_char}:
                 blocks.append((info_string, preceding_lines, content_lines, False))
                 in_fence = False
                 prose_since_last_block = []
@@ -403,11 +391,7 @@ def wrap_unfenced_search_replace(text: str) -> str | None:
         if in_fence:
             stripped = ln.lstrip(" ")
             indent = len(ln) - len(stripped)
-            if (
-                indent <= 3
-                and stripped.startswith(fence_char * fence_len)
-                and set(stripped.rstrip()) == {fence_char}
-            ):
+            if indent <= 3 and stripped.startswith(fence_char * fence_len) and set(stripped.rstrip()) == {fence_char}:
                 in_fence = False
             out.append(ln)
             continue
@@ -476,11 +460,7 @@ def contains_search_replace(content_lines: list[str], is_markdown: bool = False)
         else:
             stripped = ln.lstrip(" ")
             indent = len(ln) - len(stripped)
-            if (
-                indent <= 3
-                and stripped.startswith(fence_char * fence_len)
-                and set(stripped.rstrip()) == {fence_char}
-            ):
+            if indent <= 3 and stripped.startswith(fence_char * fence_len) and set(stripped.rstrip()) == {fence_char}:
                 in_fence = False
     return False
 
@@ -593,23 +573,22 @@ def apply_hunks_to_text(original_text: str, hunks: list[SearchReplaceHunk]) -> t
         n = len(search_lines)
 
         # Tier 1: Exact full-line slice match
-        exact_matches = [
-            i for i in range(len(cur_lines) - n + 1) if cur_lines[i : i + n] == search_lines
-        ]
+        exact_matches = [i for i in range(len(cur_lines) - n + 1) if cur_lines[i : i + n] == search_lines]
         if len(exact_matches) == 1:
             pos = exact_matches[0]
             new_lines = cur_lines[:pos] + rep_lines + cur_lines[pos + n :]
             current = _join_content_lines(new_lines, had_trailing_nl or (not current and bool(new_lines)))
             continue
         if len(exact_matches) > 1:
-            return None, f"Hunk #{idx} SEARCH matched {len(exact_matches)} locations (ambiguous); include more surrounding context."
+            return (
+                None,
+                f"Hunk #{idx} SEARCH matched {len(exact_matches)} locations (ambiguous); include more surrounding context.",
+            )
 
         # Tier 2: Line-by-line trailing-whitespace-normalized match
         norm_search = [ln.rstrip() for ln in search_lines]
         norm_cur = [ln.rstrip() for ln in cur_lines]
-        fuzzy_matches = [
-            i for i in range(len(norm_cur) - n + 1) if norm_cur[i : i + n] == norm_search
-        ]
+        fuzzy_matches = [i for i in range(len(norm_cur) - n + 1) if norm_cur[i : i + n] == norm_search]
 
         if len(fuzzy_matches) == 1:
             pos = fuzzy_matches[0]
@@ -617,7 +596,10 @@ def apply_hunks_to_text(original_text: str, hunks: list[SearchReplaceHunk]) -> t
             current = _join_content_lines(new_lines, had_trailing_nl or (not current and bool(new_lines)))
             continue
         if len(fuzzy_matches) > 1:
-            return None, f"Hunk #{idx} SEARCH matched {len(fuzzy_matches)} locations (ambiguous); include more surrounding context."
+            return (
+                None,
+                f"Hunk #{idx} SEARCH matched {len(fuzzy_matches)} locations (ambiguous); include more surrounding context.",
+            )
 
         hint = find_closest_line_hint(current, hunk.search)
         hint_suffix = f" ({hint})" if hint else ""
@@ -1113,9 +1095,7 @@ def render_table(plan: list[ParsedBlock], show_no_path: bool = False) -> None:
 
     console.print(table)
     if skipped_no_path:
-        console.print(
-            f"[dim]Ignored {skipped_no_path} non-file code block(s) (use -v to list).[/]"
-        )
+        console.print(f"[dim]Ignored {skipped_no_path} non-file code block(s) (use -v to list).[/]")
 
 
 def apply_selection_command(plan: list[ParsedBlock], expr: str) -> None:
@@ -1249,7 +1229,9 @@ def cmd_apply(
     writable_any = any(b.status in {"NEW", "PATCH", "UPDATE", "WARN_PARTIAL"} for b in plan)
     if not writable_any:
         if error_items and not dry_run and not yes:
-            choice = console.input("\n[bold]Copy error report to clipboard for the AI?[/] \\[e] / \\[n]o: ").strip().lower()
+            choice = (
+                console.input("\n[bold]Copy error report to clipboard for the AI?[/] \\[e] / \\[n]o: ").strip().lower()
+            )
             if choice in {"e", "err", "error"}:
                 write_text(build_error_feedback(plan))
                 console.print("[cyan]Copied error report to clipboard.[/]")
@@ -1299,9 +1281,7 @@ def cmd_apply(
                 console.print("[yellow]No non-warning files selected. Use \\[s]elect or \\[n]o to cancel.[/]")
                 continue
             created, updated, skipped_w = write_selected(plan, include_warnings=False)
-            console.print(
-                f"[bold green]Done:[/] {created} created, {updated} updated ({skipped_w} warning skipped)."
-            )
+            console.print(f"[bold green]Done:[/] {created} created, {updated} updated ({skipped_w} warning skipped).")
             return 0
         if choice in {"e", "err", "error"} and error_items:
             write_text(build_error_feedback(plan))

@@ -12,14 +12,7 @@ from llm_bridge.context_cmd import (
 
 
 def test_extract_request_lines_prefers_fenced_blocks():
-    clip = (
-        "Here are the files I need to inspect:\n\n"
-        "```text\n"
-        "src/app.py\n"
-        "grep: MySymbol\n"
-        "```\n\n"
-        "Thanks!\n"
-    )
+    clip = "Here are the files I need to inspect:\n\n```text\nsrc/app.py\ngrep: MySymbol\n```\n\nThanks!\n"
     assert extract_request_lines_from_text(clip) == ["src/app.py", "grep: MySymbol"]
 
 

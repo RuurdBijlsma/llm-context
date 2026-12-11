@@ -93,11 +93,7 @@ def extract_request_lines_from_text(text: str) -> list[str]:
         else:
             stripped = line.lstrip(" ")
             indent = len(line) - len(stripped)
-            if (
-                indent <= 3
-                and stripped.startswith(fence_char * fence_len)
-                and set(stripped.rstrip()) == {fence_char}
-            ):
+            if indent <= 3 and stripped.startswith(fence_char * fence_len) and set(stripped.rstrip()) == {fence_char}:
                 fenced_lines.extend(current_block)
                 in_fence = False
                 found_closed = True
@@ -226,7 +222,10 @@ def format_file_section(
 
     if is_binary_file(full_path):
         size = full_path.stat().st_size
-        return f"## File: {rel_display} [SKIPPED: binary file ({format_size(size)})]\n\n", f"Skipped (binary): {rel_display}"
+        return (
+            f"## File: {rel_display} [SKIPPED: binary file ({format_size(size)})]\n\n",
+            f"Skipped (binary): {rel_display}",
+        )
 
     size = full_path.stat().st_size
     if start_line is None and size > max_bytes:
@@ -551,9 +550,7 @@ def finish_copy(text: str, label: str, warnings: list[str]) -> int:
     approx_tokens = max(1, (len(text) + 3) // 4)
     for w in warnings:
         console.print(f"[yellow]  ! {w}[/]")
-    console.print(
-        f"[bold cyan]Copied {label}[/] [dim](~{approx_tokens / 1000:.1f}k tokens, {len(text):,} chars)[/]"
-    )
+    console.print(f"[bold cyan]Copied {label}[/] [dim](~{approx_tokens / 1000:.1f}k tokens, {len(text):,} chars)[/]")
     return 0
 
 
@@ -624,8 +621,7 @@ def cmd_context(root: Path, raw_items: list[str], max_bytes: int) -> int:
         if drop_paths:
             console.print(f"[dim]Reading {len(drop_paths)} item(s) from clipboard FileDropList...[/]")
             requests = [
-                ContextRequest(kind="path", raw=str(p), arg=str(p), allow_outside_root=True)
-                for p in drop_paths
+                ContextRequest(kind="path", raw=str(p), arg=str(p), allow_outside_root=True) for p in drop_paths
             ]
         else:
             clip = read_text()

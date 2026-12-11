@@ -41,7 +41,7 @@ def test_diff_block_does_not_overwrite_source_file():
 
 def test_html_to_markdown_preserves_code_language():
     html = (
-        '<p>### File: <code>src/run.sh</code></p>'
+        "<p>### File: <code>src/run.sh</code></p>"
         '<div class="hdr"><button>Copy</button></div>'
         '<pre><code class="language-bash">echo hi\n</code></pre>'
     )
@@ -59,7 +59,8 @@ def test_apply_hunks_line_boundary_and_trailing_blank_lines():
     hunks = [SearchReplaceHunk(search="return result", replace="return other")]
     updated, err = apply_hunks_to_text(original, hunks)
     assert updated is None
-    assert err is not None and "0 times" in err
+    assert err is not None
+    assert "0 times" in err
 
     # Preserve trailing blank line in SEARCH and REPLACE
     original2 = "a\nb\n\nc\n"
@@ -76,15 +77,18 @@ def test_apply_hunks_line_boundary_and_trailing_blank_lines():
     assert parse_err is None
     updated2, apply_err = apply_hunks_to_text(original2, parsed)
     assert apply_err is None
+    assert updated2 is not None
     assert updated2 == "a\nb_new\n\nc\n"
 
     # Empty REPLACE deletes matched lines cleanly
-    del_hunks, parse_err = parse_search_replace_hunks([
-        "<<<<<<< SEARCH",
-        "b_new",
-        "=======",
-        ">>>>>>> REPLACE",
-    ])
+    del_hunks, parse_err = parse_search_replace_hunks(
+        [
+            "<<<<<<< SEARCH",
+            "b_new",
+            "=======",
+            ">>>>>>> REPLACE",
+        ]
+    )
     assert parse_err is None
     updated3, apply_err = apply_hunks_to_text(updated2, del_hunks)
     assert apply_err is None
@@ -135,18 +139,7 @@ def test_build_plan_same_does_not_deselect_patch_and_merges_delta(tmp_path: Path
 
 
 def test_wrap_unfenced_search_replace_respects_existing_fences():
-    text = (
-        "### File: `src/app.py`\n"
-        "<<<<<<< SEARCH\n"
-        "old\n"
-        "=======\n"
-        "new\n"
-        ">>>>>>> REPLACE\n\n"
-        "---\n"
-        "```bash\n"
-        "pytest\n"
-        "```\n"
-    )
+    text = "### File: `src/app.py`\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\n\n---\n```bash\npytest\n```\n"
     wrapped = wrap_unfenced_search_replace(text)
     assert wrapped is not None
     blocks = parse_markdown_blocks(wrapped)
@@ -244,23 +237,24 @@ def test_build_plan_guards_warnings_truncation_and_new_plus_patch(tmp_path: Path
     plan = build_plan(md, tmp_path)
     statuses = [b.status for b in plan]
     assert statuses == [
-        "UNSAFE",       # ../outside.py
-        "UNSAFE",       # .git/config
-        "UNSAFE",       # existing directory src/v1.0
-        "UPDATE",       # unique.py resolved from repo
-        "AMBIGUOUS",    # dup.py
-        "PATCH_FAIL",   # latin1.txt non-UTF-8
-        "WARN_PARTIAL", # big.py placeholder + shrinkage
-        "NEW",          # brand_new.py (merged into next block)
-        "PATCH",        # brand_new.py cumulative patch
-        "TRUNCATED",    # cut.py unclosed fence
+        "UNSAFE",  # ../outside.py
+        "UNSAFE",  # .git/config
+        "UNSAFE",  # existing directory src/v1.0
+        "UPDATE",  # unique.py resolved from repo
+        "AMBIGUOUS",  # dup.py
+        "PATCH_FAIL",  # latin1.txt non-UTF-8
+        "WARN_PARTIAL",  # big.py placeholder + shrinkage
+        "NEW",  # brand_new.py (merged into next block)
+        "PATCH",  # brand_new.py cumulative patch
+        "TRUNCATED",  # cut.py unclosed fence
     ]
     assert not plan[7].selected
     assert plan[8].selected
 
     apply_selection_command(plan, "!7")
     assert not plan[6].selected
-    assert plan[3].selected and plan[8].selected
+    assert plan[3].selected
+    assert plan[8].selected
 
     created, updated, _ = write_selected(plan)
     assert (created, updated) == (1, 1)

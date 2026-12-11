@@ -145,3 +145,18 @@ llm tree src/                   # alias: t (optional --depth N)
 - **Review changes in Git / your IDE**: `llm apply` keeps path traversal and `.git/` writes blocked, preserves CRLF/LF
   line endings, and flags truncated or suspiciously shrunk full-file overwrites—leaving final diff review to your IDE or
   `git diff`.
+
+---
+
+## Development & Quality Checks
+
+From the `llm-bridge` directory:
+
+```powershell
+uv sync
+uv run ruff check .
+uv run ruff format --check .
+uv run ty check
+uv run deptry .
+uv run pytest --cov
+```

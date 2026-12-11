@@ -53,6 +53,8 @@ IGNORED_WALK_DIRS = {
 
 DEFAULT_MAX_CONTENT_BYTES = 250 * 1024
 
+type _TreeDict = dict[str, _TreeDict | str]
+
 
 @dataclass(frozen=True)
 class RepoFileEntry:
@@ -233,7 +235,7 @@ def format_file_tree(
 ) -> list[str]:
     if max_depth is not None and max_depth < 1:
         max_depth = 1
-    tree: dict[str, dict | str] = {}
+    tree: _TreeDict = {}
 
     for entry in entries:
         parts = entry.rel_path.split("/")
@@ -261,7 +263,7 @@ def format_file_tree(
 
     lines: list[str] = []
 
-    def walk(node: dict[str, dict | str], indent: str) -> None:
+    def walk(node: _TreeDict, indent: str) -> None:
         keys = sorted(node.keys(), key=lambda k: (not isinstance(node[k], dict), k.lower()))
         for idx, name in enumerate(keys):
             is_last = idx == len(keys) - 1

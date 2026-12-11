@@ -60,8 +60,12 @@ def test_count_lines_fast_and_binary_detection(tmp_path: Path):
 def test_rg_exclude_globs():
     globs = rg_exclude_globs((".sqlx/", "/docs/", "*.log"))
     assert globs == [
-        "--glob", "!.sqlx/**",
-        "--glob", "!/docs/**",
-        "--glob", "!*.log",
-        "--glob", "!*.log/**",
+        "--glob",
+        "!.sqlx/**",
+        "--glob",
+        "!/docs/**",
+        "--glob",
+        "!*.log",
+        "--glob",
+        "!*.log/**",
     ]
