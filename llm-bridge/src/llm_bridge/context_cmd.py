@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import fnmatch
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from rich.console import Console
 
@@ -22,6 +21,7 @@ from llm_bridge.repo import (
     list_repo_files,
     load_llmignore,
     matches_patterns,
+    rg_exclude_globs,
     run_git,
 )
 
@@ -41,6 +41,7 @@ class ContextRequest:
     arg: str = ""
     start_line: int | None = None
     end_line: int | None = None
+    allow_outside_root: bool = False
 
 
 def choose_fence(text: str) -> str:
@@ -67,7 +68,50 @@ def strip_markdown_decorations(raw_line: str) -> str | None:
     return line or None
 
 
-def parse_request_lines(lines: list[str], root: Path) -> list[ContextRequest]:
+def extract_request_lines_from_text(text: str) -> list[str]:
+    """If text contains closed markdown fences, extract lines inside them; otherwise use all lines."""
+    lines = text.splitlines()
+    fenced_lines: list[str] = []
+    current_block: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    found_closed = False
+
+    for line in lines:
+        if not in_fence:
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+            if m:
+                fence = m.group(1)
+                info = m.group(2).strip()
+                if fence[0] == "`" and "`" in info:
+                    continue
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                current_block = []
+        else:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and set(stripped.rstrip()) == {fence_char}
+            ):
+                fenced_lines.extend(current_block)
+                in_fence = False
+                found_closed = True
+            else:
+                current_block.append(line)
+
+    return fenced_lines if found_closed else lines
+
+
+def parse_request_lines(
+    lines: list[str],
+    root: Path,
+    allow_outside_root: bool = False,
+) -> list[ContextRequest]:
     requests: list[ContextRequest] = []
     for raw in lines:
         cleaned = strip_markdown_decorations(raw)
@@ -79,14 +123,28 @@ def parse_request_lines(lines: list[str], root: Path) -> list[ContextRequest]:
             kind = m_dir.group(1).lower()
             if kind == "search":
                 kind = "grep"
-            requests.append(ContextRequest(kind=kind, raw=cleaned, arg=m_dir.group(2).strip()))
+            requests.append(
+                ContextRequest(
+                    kind=kind,
+                    raw=cleaned,
+                    arg=m_dir.group(2).strip(),
+                    allow_outside_root=allow_outside_root,
+                )
+            )
             continue
 
         # Check literal path first (in case filename has weird chars)
         norm = cleaned.replace("\\", "/").lstrip("./") if not Path(cleaned).is_absolute() else cleaned
         candidate_path = Path(norm) if Path(norm).is_absolute() else (root / norm)
         if candidate_path.exists():
-            requests.append(ContextRequest(kind="path", raw=cleaned, arg=norm))
+            requests.append(
+                ContextRequest(
+                    kind="path",
+                    raw=cleaned,
+                    arg=norm,
+                    allow_outside_root=allow_outside_root,
+                )
+            )
             continue
 
         # Check :start-end or :line
@@ -101,6 +159,7 @@ def parse_request_lines(lines: list[str], root: Path) -> list[ContextRequest]:
                     arg=p_str,
                     start_line=min(s_ln, e_ln),
                     end_line=max(s_ln, e_ln),
+                    allow_outside_root=allow_outside_root,
                 )
             )
             continue
@@ -116,15 +175,30 @@ def parse_request_lines(lines: list[str], root: Path) -> list[ContextRequest]:
                     arg=p_str,
                     start_line=max(1, ln - 25),
                     end_line=ln + 25,
+                    allow_outside_root=allow_outside_root,
                 )
             )
             continue
 
         if any(ch in cleaned for ch in ("*", "?", "[")):
-            requests.append(ContextRequest(kind="glob", raw=cleaned, arg=cleaned.replace("\\", "/")))
+            requests.append(
+                ContextRequest(
+                    kind="glob",
+                    raw=cleaned,
+                    arg=cleaned.replace("\\", "/"),
+                    allow_outside_root=allow_outside_root,
+                )
+            )
             continue
 
-        requests.append(ContextRequest(kind="path", raw=cleaned, arg=norm))
+        requests.append(
+            ContextRequest(
+                kind="path",
+                raw=cleaned,
+                arg=norm,
+                allow_outside_root=allow_outside_root,
+            )
+        )
 
     return requests
 
@@ -160,6 +234,13 @@ def format_file_section(
     if start_line is not None and end_line is not None:
         all_lines = text.splitlines()
         total = len(all_lines)
+        if total == 0:
+            return f"## File: {rel_display} (empty file, 0 lines)\n\n", None
+        if start_line > total:
+            return (
+                f"## File: {rel_display} [EMPTY RANGE: requested lines {start_line}-{end_line}, file has {total} lines]\n\n",
+                f"Out-of-range ({start_line}-{end_line} > {total}L): {rel_display}",
+            )
         s = max(1, start_line)
         e = min(total, end_line)
         sliced = all_lines[s - 1 : e]
@@ -179,8 +260,20 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
     if not pattern:
         return "## Grep: [EMPTY PATTERN]\n\n"
 
+    ignores = DEFAULT_ADDITIONAL_IGNORES + load_llmignore(root)
+
     # Prefer ripgrep if available, otherwise git grep
-    rg_cmd = ["rg", "-n", "--no-heading", "--color=never", "-m", str(max_matches), "--", pattern]
+    rg_cmd = [
+        "rg",
+        "-n",
+        "--no-heading",
+        "--color=never",
+        "-m",
+        str(max_matches),
+        *rg_exclude_globs(ignores),
+        "--",
+        pattern,
+    ]
     if path_scope:
         rg_cmd.append(path_scope)
 
@@ -199,9 +292,9 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
         res = None
 
     if res is None:
-        git_args = ["grep", "-n", "-I", "--", pattern]
-        if path_scope:
-            git_args.append(path_scope)
+        excludes = git_exclude_pathspecs(ignores)
+        scope = path_scope or "."
+        git_args = ["grep", "-n", "-I", "--", pattern, scope, *excludes]
         res = run_git(git_args, root)
 
     if res is None:
@@ -211,14 +304,18 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
     if not lines:
         return f"## Grep: `{pattern}`\nNo matches found.\n\n"
 
+    total_matches = len(lines)
     truncated_note = ""
-    if len(lines) > max_matches:
+    if total_matches > max_matches:
         lines = lines[:max_matches]
         truncated_note = f"\n... (truncated to {max_matches} matches)"
+        count_label = f"{max_matches} shown, truncated"
+    else:
+        count_label = f"{total_matches} matches"
 
     body = "\n".join(lines) + truncated_note + "\n"
     fence = choose_fence(body)
-    return f"## Grep: `{pattern}` ({len(lines)} matches)\n{fence}\n{body}{fence}\n\n"
+    return f"## Grep: `{pattern}` ({count_label})\n{fence}\n{body}{fence}\n\n"
 
 
 def run_git_diff_section(root: Path, target_arg: str = "", content_ignores: tuple[str, ...] = ()) -> str:
@@ -309,22 +406,41 @@ def resolve_requests_to_markdown(
 
     all_repo_files: list[str] | None = None
 
+    root_resolved = root.resolve()
+
     def get_repo_files() -> list[str]:
         nonlocal all_repo_files
         if all_repo_files is None:
             all_repo_files = list_repo_files(root)
         return all_repo_files
 
-    def add_file(full_path: Path, start_ln: int | None = None, end_ln: int | None = None) -> None:
+    def is_within_root(resolved: Path) -> bool:
+        try:
+            resolved.relative_to(root_resolved)
+            return True
+        except ValueError:
+            return False
+
+    def add_file(
+        full_path: Path,
+        start_ln: int | None = None,
+        end_ln: int | None = None,
+        allow_outside_root: bool = False,
+    ) -> None:
         nonlocal file_count
         resolved = full_path.resolve()
+        if not allow_outside_root and not is_within_root(resolved):
+            warnings.append(f"Blocked outside repo: {full_path}")
+            chunks.append(f"## File: {full_path} [SKIPPED: path escapes repository root]\n\n")
+            return
+
         key = (resolved, start_ln, end_ln)
         if key in seen_files:
             return
         seen_files.add(key)
 
         try:
-            rel_display = resolved.relative_to(root).as_posix()
+            rel_display = resolved.relative_to(root_resolved).as_posix()
         except ValueError:
             rel_display = str(resolved)
 
@@ -353,34 +469,43 @@ def resolve_requests_to_markdown(
         elif req.kind == "status":
             chunks.append(run_git_status_section(root))
         elif req.kind == "tree":
-            sec, _ = build_tree_section(root, subdir=req.arg or None, max_bytes=max_bytes)
+            subdir = req.arg or None
+            if subdir and not req.allow_outside_root and not is_within_root((root / subdir).resolve()):
+                warnings.append(f"Blocked outside repo: {req.raw}")
+                chunks.append(f"## File & Directory Structure ({subdir}) [SKIPPED: path escapes repository root]\n\n")
+                continue
+            sec, _ = build_tree_section(root, subdir=subdir, max_bytes=max_bytes)
             chunks.append(sec)
         elif req.kind == "glob":
             pat = req.arg.lstrip("./")
-            matched = [f for f in get_repo_files() if fnmatch.fnmatch(f, pat)]
+            matched = [f for f in get_repo_files() if PurePosixPath(f).full_match(pat)]
             if not matched:
                 warnings.append(f"Glob matched 0 files: {req.raw}")
                 chunks.append(f"## Glob: `{req.raw}` [0 MATCHES]\n\n")
             for rel in matched:
-                add_file(root / rel)
+                add_file(root / rel, allow_outside_root=req.allow_outside_root)
         elif req.kind == "line_range":
             p = Path(req.arg)
             full = p if p.is_absolute() else (root / p)
-            add_file(full, req.start_line, req.end_line)
+            add_file(full, req.start_line, req.end_line, allow_outside_root=req.allow_outside_root)
         elif req.kind == "path":
             p = Path(req.arg)
             full = p if p.is_absolute() else (root / p)
-            if not full.exists():
+            resolved = full.resolve()
+            if not req.allow_outside_root and not is_within_root(resolved):
+                warnings.append(f"Blocked outside repo: {req.raw}")
+                chunks.append(f"## File: {req.raw} [SKIPPED: path escapes repository root]\n\n")
+            elif not resolved.exists():
                 warnings.append(f"Missing: {req.raw}")
                 chunks.append(f"## File: {req.raw} [MISSING]\n\n")
-            elif full.is_dir():
-                dir_files = list_repo_files(full, ignore_root=root)
+            elif resolved.is_dir():
+                dir_files = list_repo_files(resolved, ignore_root=root)
                 if not dir_files:
                     warnings.append(f"Empty directory: {req.raw}")
                 for rel in dir_files:
-                    add_file(full / rel)
+                    add_file(resolved / rel, allow_outside_root=req.allow_outside_root)
             else:
-                add_file(full)
+                add_file(resolved, allow_outside_root=req.allow_outside_root)
 
     return "".join(chunks), file_count, warnings
 
@@ -434,9 +559,9 @@ def cmd_init(
     if drop_paths:
         console.print(f"[green]+ Found {len(drop_paths)} clipboard FileDrop item(s)[/]")
         for p in drop_paths:
-            requests.append(ContextRequest(kind="path", raw=str(p), arg=str(p)))
+            requests.append(ContextRequest(kind="path", raw=str(p), arg=str(p), allow_outside_root=True))
     if seed_paths:
-        requests.extend(parse_request_lines(seed_paths, root))
+        requests.extend(parse_request_lines(seed_paths, root, allow_outside_root=True))
 
     seed_count = 0
     if requests:
@@ -457,18 +582,25 @@ def cmd_context(root: Path, raw_items: list[str], max_bytes: int) -> int:
     requests: list[ContextRequest] = []
 
     if raw_items:
-        requests = parse_request_lines(raw_items, root)
+        requests = parse_request_lines(raw_items, root, allow_outside_root=True)
     else:
         drop_paths = read_file_drop_list()
         if drop_paths:
             console.print(f"[dim]Reading {len(drop_paths)} item(s) from clipboard FileDropList...[/]")
-            requests = [ContextRequest(kind="path", raw=str(p), arg=str(p)) for p in drop_paths]
+            requests = [
+                ContextRequest(kind="path", raw=str(p), arg=str(p), allow_outside_root=True)
+                for p in drop_paths
+            ]
         else:
             clip = read_text()
             if not clip.strip():
                 console.print("[yellow]Clipboard is empty and no paths were passed.[/]")
                 return 1
-            requests = parse_request_lines(clip.splitlines(), root)
+            requests = parse_request_lines(
+                extract_request_lines_from_text(clip),
+                root,
+                allow_outside_root=False,
+            )
 
     if not requests:
         console.print("[yellow]No valid file paths or directives found.[/]")

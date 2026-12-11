@@ -25,7 +25,7 @@ searches, and other things that a desktop agent would be able to do.
         * replace the whole file
         * create a new file
         * patch an existing file with a diff
-    * Can only be run on a clean git repo
+    * Warns if your git working tree already has uncommitted changes
     * The whole llm message must be copied for this if you want to apply all edits at once
 
 ---
@@ -35,7 +35,6 @@ searches, and other things that a desktop agent would be able to do.
 - UV
 - git
 - ripgrep: `winget install BurntSushi.ripgrep.MSVC` -> used if available, otherwise git is used.
-- Windows only for now
 
 ### 1. Put `llm` on your `PATH`
 

@@ -81,6 +81,8 @@ PARTIAL_MARKERS = (
 class SearchReplaceHunk:
     search: str
     replace: str
+    search_lines: tuple[str, ...] | None = None
+    replace_lines: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -121,11 +123,9 @@ def clean_candidate(raw: str) -> str | None:
     if not name or name in {".", ".."}:
         return None
 
-    has_slash = "/" in s
-    has_ext = "." in name and not name.endswith(".") and len(name.rsplit(".", 1)[-1]) <= 12
-    if has_slash and (has_ext or name in EXTENSIONLESS_NAMES):
-        return s
-    if not has_slash and (has_ext or name in EXTENSIONLESS_NAMES):
+    is_dotfile = name.startswith(".") and len(name) > 1
+    has_ext = "." in name and not name.endswith(".") and (len(name.rsplit(".", 1)[-1]) <= 12 or is_dotfile)
+    if has_ext or name in EXTENSIONLESS_NAMES:
         return s
     return None
 
@@ -168,6 +168,12 @@ def extract_path_from_line(line: str) -> str | None:
     return None
 
 
+def _accept_path_for_language(candidate: str, language: str) -> str | None:
+    if language.lower() in {"diff", "patch"} and not candidate.lower().endswith((".diff", ".patch")):
+        return None
+    return candidate
+
+
 def extract_path_for_block(
     info_string: str,
     language: str,
@@ -179,18 +185,18 @@ def extract_path_for_block(
     if attr_match:
         c = clean_candidate(attr_match.group(1))
         if c:
-            return c
+            return _accept_path_for_language(c, language)
 
     if ":" in info_string:
         _, maybe_path = info_string.split(":", 1)
         c = clean_candidate(maybe_path.strip().split()[0] if maybe_path.strip() else "")
         if c and "/" in c:
-            return c
+            return _accept_path_for_language(c, language)
 
     for token in info_string.strip().split()[1:]:
         c = clean_candidate(token)
         if c and "/" in c:
-            return c
+            return _accept_path_for_language(c, language)
 
     # 2. Preceding prose lines (up to 3 non-empty lines, stopping at horizontal rules)
     is_non_file_lang = language.lower() in NON_FILE_PROSE_LANGS
@@ -213,7 +219,7 @@ def extract_path_for_block(
 
         found = extract_path_from_line(stripped)
         if found:
-            return found
+            return _accept_path_for_language(found, language)
 
         checked_non_empty += 1
         if checked_non_empty >= 3:
@@ -228,7 +234,7 @@ def extract_path_for_block(
             if m:
                 c = clean_candidate(m.group(1))
                 if c and "/" in c:
-                    return c
+                    return _accept_path_for_language(c, language)
             break
 
     return None
@@ -282,13 +288,26 @@ def parse_markdown_blocks(text: str) -> list[tuple[str, list[str], list[str], bo
     return blocks
 
 
+_HTML_LANG_CLASS_RE = re.compile(r"(?:^|\s)(?:language|lang)-([A-Za-z0-9_+-]+)(?:\s|$)")
+
+
 class _ClipboardHTMLToMarkdown(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._out: list[str] = []
         self._in_pre = False
         self._pre_buf: list[str] = []
+        self._pre_lang = ""
         self._skip_depth = 0
+
+    @staticmethod
+    def _extract_lang(attrs: list[tuple[str, str | None]]) -> str:
+        for k, v in attrs:
+            if k.lower() == "class" and v:
+                m = _HTML_LANG_CLASS_RE.search(v)
+                if m:
+                    return m.group(1)
+        return ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
@@ -301,9 +320,12 @@ class _ClipboardHTMLToMarkdown(HTMLParser):
         if t == "pre":
             self._in_pre = True
             self._pre_buf = []
+            self._pre_lang = self._extract_lang(attrs)
         elif self._in_pre:
             if t == "br":
                 self._pre_buf.append("\n")
+            elif t == "code" and not self._pre_lang:
+                self._pre_lang = self._extract_lang(attrs)
         else:
             if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
                 self._out.append(f"\n{'#' * int(t[1])} ")
@@ -329,9 +351,10 @@ class _ClipboardHTMLToMarkdown(HTMLParser):
                 code += "\n"
             longest = max((len(m.group(0)) for m in re.finditer(r"`{3,}", code)), default=0)
             fence = "`" * max(3, longest + 1)
-            self._out.append(f"\n{fence}\n{code}{fence}\n")
+            self._out.append(f"\n{fence}{self._pre_lang}\n{code}{fence}\n")
             self._in_pre = False
             self._pre_buf = []
+            self._pre_lang = ""
         elif self._in_pre:
             if t in {"div", "p"} and self._pre_buf and not self._pre_buf[-1].endswith("\n"):
                 self._pre_buf.append("\n")
@@ -367,9 +390,36 @@ def wrap_unfenced_search_replace(text: str) -> str | None:
         return None
 
     out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
     in_hunk = False
     has_wrapped = False
+
     for ln in lines:
+        if in_fence:
+            stripped = ln.lstrip(" ")
+            indent = len(ln) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and set(stripped.rstrip()) == {fence_char}
+            ):
+                in_fence = False
+            out.append(ln)
+            continue
+
+        if not in_hunk:
+            m = FENCE_OPEN_RE.match(ln)
+            if m:
+                fence = m.group(1)
+                if not (fence[0] == "`" and "`" in m.group(2).strip()):
+                    in_fence = True
+                    fence_char = fence[0]
+                    fence_len = len(fence)
+                out.append(ln)
+                continue
+
         if not in_hunk and SEARCH_MARKER_RE.match(ln):
             out.append("```")
             out.append(ln)
@@ -431,6 +481,8 @@ def parse_search_replace_hunks(content_lines: list[str]) -> tuple[list[SearchRep
                     SearchReplaceHunk(
                         search="\n".join(search_buf),
                         replace="\n".join(replace_buf),
+                        search_lines=tuple(search_buf),
+                        replace_lines=tuple(replace_buf),
                     )
                 )
                 state = "OUTSIDE"
@@ -472,6 +524,20 @@ def find_closest_line_hint(file_text: str, search_text: str) -> str:
     return f"closest region around lines {best_start + 1}-{min(len(file_lines), best_start + win)} ({int(best_ratio * 100)}% similar)"
 
 
+def _split_content_lines(text: str) -> tuple[list[str], bool]:
+    if not text:
+        return [], False
+    had_trailing_nl = text.endswith("\n")
+    body = text[:-1] if had_trailing_nl else text
+    return body.split("\n"), had_trailing_nl
+
+
+def _join_content_lines(lines: list[str], had_trailing_nl: bool) -> str:
+    if not lines:
+        return ""
+    return "\n".join(lines) + ("\n" if had_trailing_nl else "")
+
+
 def apply_hunks_to_text(original_text: str, hunks: list[SearchReplaceHunk]) -> tuple[str | None, str | None]:
     """
     Apply SEARCH/REPLACE hunks sequentially.
@@ -483,34 +549,41 @@ def apply_hunks_to_text(original_text: str, hunks: list[SearchReplaceHunk]) -> t
         if not hunk.search.strip():
             return None, f"Hunk #{idx} has an empty SEARCH block; include unique surrounding context."
 
-        # Tier 1: Exact substring match
-        occurrences = current.count(hunk.search)
-        if occurrences == 1:
-            current = current.replace(hunk.search, hunk.replace, 1)
+        cur_lines, had_trailing_nl = _split_content_lines(current)
+        search_lines = list(hunk.search_lines) if hunk.search_lines is not None else hunk.search.split("\n")
+        rep_lines = (
+            list(hunk.replace_lines)
+            if hunk.replace_lines is not None
+            else ([] if hunk.replace == "" else hunk.replace.split("\n"))
+        )
+        n = len(search_lines)
+
+        # Tier 1: Exact full-line slice match
+        exact_matches = [
+            i for i in range(len(cur_lines) - n + 1) if cur_lines[i : i + n] == search_lines
+        ]
+        if len(exact_matches) == 1:
+            pos = exact_matches[0]
+            new_lines = cur_lines[:pos] + rep_lines + cur_lines[pos + n :]
+            current = _join_content_lines(new_lines, had_trailing_nl or (not current and bool(new_lines)))
             continue
-        if occurrences > 1:
-            return None, f"Hunk #{idx} SEARCH matched {occurrences} locations (ambiguous); include more surrounding context."
+        if len(exact_matches) > 1:
+            return None, f"Hunk #{idx} SEARCH matched {len(exact_matches)} locations (ambiguous); include more surrounding context."
 
         # Tier 2: Line-by-line trailing-whitespace-normalized match
-        cur_lines = current.splitlines()
-        search_lines = hunk.search.splitlines()
-        n = len(search_lines)
         norm_search = [ln.rstrip() for ln in search_lines]
         norm_cur = [ln.rstrip() for ln in cur_lines]
-
-        matches_at: list[int] = [
+        fuzzy_matches = [
             i for i in range(len(norm_cur) - n + 1) if norm_cur[i : i + n] == norm_search
         ]
 
-        if len(matches_at) == 1:
-            pos = matches_at[0]
-            had_trailing_nl = current.endswith("\n")
-            rep_lines = hunk.replace.splitlines()
+        if len(fuzzy_matches) == 1:
+            pos = fuzzy_matches[0]
             new_lines = cur_lines[:pos] + rep_lines + cur_lines[pos + n :]
-            current = "\n".join(new_lines) + ("\n" if had_trailing_nl else "")
+            current = _join_content_lines(new_lines, had_trailing_nl or (not current and bool(new_lines)))
             continue
-        if len(matches_at) > 1:
-            return None, f"Hunk #{idx} SEARCH matched {len(matches_at)} locations (ambiguous); include more surrounding context."
+        if len(fuzzy_matches) > 1:
+            return None, f"Hunk #{idx} SEARCH matched {len(fuzzy_matches)} locations (ambiguous); include more surrounding context."
 
         hint = find_closest_line_hint(current, hunk.search)
         hint_suffix = f" ({hint})" if hint else ""
@@ -534,6 +607,7 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
     repo_index = build_repo_name_index(root)
 
     staged_content: dict[Path, str] = {}
+    disk_content: dict[Path, str] = {}
     staged_le: dict[Path, str] = {}
     last_full_idx: dict[Path, int] = {}
     plan: list[ParsedBlock] = []
@@ -691,9 +765,11 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
                     continue
                 raw_existing = target.read_bytes()
                 staged_le[target] = detect_line_ending(raw_existing)
-                staged_content[target] = (
+                existing_norm = (
                     raw_existing.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
                 )
+                disk_content[target] = existing_norm
+                staged_content[target] = existing_norm
 
             hunks, parse_err = parse_search_replace_hunks(content_lines)
             if parse_err:
@@ -758,13 +834,18 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
                 continue
 
             staged_content[target] = new_text
+            merged_prev = False
             for prev in plan:
                 if prev.resolved_path == target and prev.selected:
                     prev.selected = False
                     prev.note = (prev.note + f"; merged into #{idx}").lstrip("; ")
+                    merged_prev = True
 
-            added, removed = count_line_delta(base_text, new_text)
+            baseline = disk_content.get(target, base_text)
+            added, removed = count_line_delta(baseline, new_text)
             note_parts.append(f"{len(hunks)} hunk(s)")
+            if merged_prev:
+                note_parts.append("cumulative")
             plan.append(
                 ParsedBlock(
                     index=idx,
@@ -787,16 +868,17 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
             continue
 
         # --- FULL FILE MODE ---
-        if target in last_full_idx:
-            prev_idx = last_full_idx[target]
-            note_parts.append(f"supersedes #{prev_idx}")
-        for prev in plan:
-            if prev.resolved_path == target and prev.selected:
-                prev.selected = False
-                prev.note = (prev.note + f"; superseded by #{idx}").lstrip("; ")
-        last_full_idx[target] = idx
-
         if not target.exists():
+            if target in last_full_idx:
+                prev_idx = last_full_idx[target]
+                note_parts.append(f"supersedes #{prev_idx}")
+            for prev in plan:
+                if prev.resolved_path == target and prev.selected:
+                    prev.selected = False
+                    prev.note = (prev.note + f"; superseded by #{idx}").lstrip("; ")
+            last_full_idx[target] = idx
+
+            disk_content.setdefault(target, "")
             staged_content[target] = body
             staged_le[target] = "\n"
             plan.append(
@@ -821,10 +903,9 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
         raw_existing = target.read_bytes()
         existing_le = detect_line_ending(raw_existing)
         existing_norm = raw_existing.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        disk_content.setdefault(target, existing_norm)
 
         if existing_norm == body:
-            staged_content[target] = existing_norm
-            staged_le[target] = existing_le
             plan.append(
                 ParsedBlock(
                     index=idx,
@@ -842,6 +923,15 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
                 )
             )
             continue
+
+        if target in last_full_idx:
+            prev_idx = last_full_idx[target]
+            note_parts.append(f"supersedes #{prev_idx}")
+        for prev in plan:
+            if prev.resolved_path == target and prev.selected:
+                prev.selected = False
+                prev.note = (prev.note + f"; superseded by #{idx}").lstrip("; ")
+        last_full_idx[target] = idx
 
         old_lines = existing_norm.splitlines()
         new_lines = body.splitlines()
@@ -973,9 +1063,13 @@ def write_selected(plan: list[ParsedBlock], include_warnings: bool = True) -> tu
         if not include_warnings and item.status == "WARN_PARTIAL":
             skipped_warnings += 1
             continue
-        item.resolved_path.parent.mkdir(parents=True, exist_ok=True)
-        out_text = item.content.replace("\n", item.line_ending)
-        item.resolved_path.write_bytes(out_text.encode("utf-8"))
+        try:
+            item.resolved_path.parent.mkdir(parents=True, exist_ok=True)
+            out_text = item.content.replace("\n", item.line_ending)
+            item.resolved_path.write_bytes(out_text.encode("utf-8"))
+        except OSError as exc:
+            console.print(f"[bold red]Failed to write {item.rel_display}:[/] {exc}")
+            continue
         if item.status == "NEW":
             created += 1
         else:
@@ -1020,20 +1114,25 @@ def cmd_apply(
         return 1
 
     plan = build_plan(raw_text, root)
-    if not plan and source is None:
+    has_actionable = any(b.status != "NO_PATH" for b in plan)
+
+    if not has_actionable:
+        wrapped = wrap_unfenced_search_replace(raw_text)
+        if wrapped:
+            wrapped_plan = build_plan(wrapped, root)
+            if any(b.status != "NO_PATH" for b in wrapped_plan):
+                plan = wrapped_plan
+                has_actionable = True
+                console.print("[dim]Parsed unfenced SEARCH/REPLACE block(s).[/]")
+
+    if not has_actionable and source is None:
         html_clip = read_html_clipboard()
         if html_clip:
             md_from_html = html_to_markdown(html_clip)
-            plan = build_plan(md_from_html, root)
-            if plan:
+            html_plan = build_plan(md_from_html, root)
+            if any(b.status != "NO_PATH" for b in html_plan):
+                plan = html_plan
                 console.print("[dim]Extracted code blocks from clipboard HTML Format.[/]")
-
-    if not plan:
-        wrapped = wrap_unfenced_search_replace(raw_text)
-        if wrapped:
-            plan = build_plan(wrapped, root)
-            if plan:
-                console.print("[dim]Parsed unfenced SEARCH/REPLACE block(s).[/]")
 
     if not plan:
         console.print("[yellow]No markdown code blocks found in input.[/]")

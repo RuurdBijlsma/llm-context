@@ -105,7 +105,7 @@ def matches_patterns(rel_path: str, patterns: tuple[str, ...]) -> bool:
 
         if "/" in core or rooted:
             if rooted:
-                if fnmatch.fnmatch(norm, core) or norm.startswith(core + "/"):
+                if fnmatch.fnmatch(norm, core) or fnmatch.fnmatch(norm, f"{core}/*"):
                     return True
             else:
                 if (
@@ -152,6 +152,18 @@ def format_size(num_bytes: int) -> str:
     return f"{(num_bytes + 1023) // 1024}KB"
 
 
+def _ignore_match_path(rel: str, root: Path, ignore_root: Path | None) -> str:
+    if ignore_root is None:
+        return rel
+    try:
+        sub = root.resolve().relative_to(ignore_root.resolve()).as_posix()
+    except ValueError:
+        return rel
+    if not sub or sub == ".":
+        return rel
+    return f"{sub.rstrip('/')}/{rel}"
+
+
 def list_repo_files(
     root: Path,
     extra_ignores: tuple[str, ...] = (),
@@ -170,7 +182,7 @@ def list_repo_files(
             full = root / rel
             if not full.is_file():
                 continue
-            if matches_patterns(rel, all_ignores):
+            if matches_patterns(_ignore_match_path(rel, root, ignore_root), all_ignores):
                 continue
             candidates.append(rel)
         return sorted(set(candidates))
@@ -180,7 +192,7 @@ def list_repo_files(
         base = Path(dirpath).relative_to(root)
         for name in sorted(filenames):
             rel = (base / name).as_posix()
-            if matches_patterns(rel, all_ignores):
+            if matches_patterns(_ignore_match_path(rel, root, ignore_root), all_ignores):
                 continue
             candidates.append(rel)
     return sorted(set(candidates))
@@ -219,6 +231,8 @@ def format_file_tree(
     entries: list[RepoFileEntry],
     max_depth: int | None = None,
 ) -> list[str]:
+    if max_depth is not None and max_depth < 1:
+        max_depth = 1
     tree: dict[str, dict | str] = {}
 
     for entry in entries:
@@ -289,3 +303,24 @@ def git_exclude_pathspecs(patterns: tuple[str, ...]) -> list[str]:
         suffix = "/**" if is_dir else ""
         specs.append(f":(exclude,glob){prefix}{core}{suffix}")
     return specs
+
+
+def rg_exclude_globs(patterns: tuple[str, ...]) -> list[str]:
+    args: list[str] = []
+    for raw in patterns:
+        pat = raw.strip()
+        if not pat or pat.startswith("#"):
+            continue
+        rooted = pat.startswith("/")
+        is_dir = pat.endswith("/")
+        core = pat.strip("/")
+        if not core:
+            continue
+        prefix = "/" if rooted else ""
+        if is_dir:
+            args.extend(["--glob", f"!{prefix}{core}/**"])
+        else:
+            args.extend(["--glob", f"!{prefix}{core}"])
+            if "/" not in core:
+                args.extend(["--glob", f"!{prefix}{core}/**"])
+    return args
