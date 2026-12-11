@@ -4,12 +4,13 @@ import difflib
 import re
 import sys
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
 
-from llm_bridge.clipboard import read_text, write_text
+from llm_bridge.clipboard import read_html_clipboard, read_text, write_text
 from llm_bridge.repo import build_repo_name_index, run_git
 
 console = Console()
@@ -279,6 +280,111 @@ def parse_markdown_blocks(text: str) -> list[tuple[str, list[str], list[str], bo
         blocks.append((info_string, preceding_lines, content_lines, True))
 
     return blocks
+
+
+class _ClipboardHTMLToMarkdown(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._out: list[str] = []
+        self._in_pre = False
+        self._pre_buf: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"button", "svg", "style", "script"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        if t == "pre":
+            self._in_pre = True
+            self._pre_buf = []
+        elif self._in_pre:
+            if t == "br":
+                self._pre_buf.append("\n")
+        else:
+            if t in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                self._out.append(f"\n{'#' * int(t[1])} ")
+            elif t == "code":
+                self._out.append("`")
+            elif t == "hr":
+                self._out.append("\n---\n")
+            elif t in {"p", "div", "li", "tr", "blockquote", "br"}:
+                self._out.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"button", "svg", "style", "script"}:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+
+        if t == "pre" and self._in_pre:
+            code = "".join(self._pre_buf).replace("\r\n", "\n").replace("\r", "\n")
+            if code and not code.endswith("\n"):
+                code += "\n"
+            longest = max((len(m.group(0)) for m in re.finditer(r"`{3,}", code)), default=0)
+            fence = "`" * max(3, longest + 1)
+            self._out.append(f"\n{fence}\n{code}{fence}\n")
+            self._in_pre = False
+            self._pre_buf = []
+        elif self._in_pre:
+            if t in {"div", "p"} and self._pre_buf and not self._pre_buf[-1].endswith("\n"):
+                self._pre_buf.append("\n")
+        else:
+            if t == "code":
+                self._out.append("`")
+            elif t in {"h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "li", "tr", "blockquote"}:
+                self._out.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_pre:
+            self._pre_buf.append(data)
+        else:
+            self._out.append(data)
+
+    def get_markdown(self) -> str:
+        return "".join(self._out)
+
+
+def html_to_markdown(html_text: str) -> str:
+    parser = _ClipboardHTMLToMarkdown()
+    parser.feed(html_text)
+    parser.close()
+    return parser.get_markdown()
+
+
+def wrap_unfenced_search_replace(text: str) -> str | None:
+    """Wrap raw SEARCH/REPLACE hunks in synthetic fences if plain text lost markdown fences."""
+    lines = text.splitlines()
+    if not contains_search_replace(lines):
+        return None
+
+    out: list[str] = []
+    in_hunk = False
+    has_wrapped = False
+    for ln in lines:
+        if not in_hunk and SEARCH_MARKER_RE.match(ln):
+            out.append("```")
+            out.append(ln)
+            in_hunk = True
+            has_wrapped = True
+        elif in_hunk and REPLACE_MARKER_RE.match(ln):
+            out.append(ln)
+            out.append("```")
+            in_hunk = False
+        else:
+            out.append(ln)
+
+    if in_hunk:
+        out.append("```")
+    return "\n".join(out) if has_wrapped else None
 
 
 def detect_line_ending(raw_bytes: bytes) -> str:
@@ -914,6 +1020,21 @@ def cmd_apply(
         return 1
 
     plan = build_plan(raw_text, root)
+    if not plan and source is None:
+        html_clip = read_html_clipboard()
+        if html_clip:
+            md_from_html = html_to_markdown(html_clip)
+            plan = build_plan(md_from_html, root)
+            if plan:
+                console.print("[dim]Extracted code blocks from clipboard HTML Format.[/]")
+
+    if not plan:
+        wrapped = wrap_unfenced_search_replace(raw_text)
+        if wrapped:
+            plan = build_plan(wrapped, root)
+            if plan:
+                console.print("[dim]Parsed unfenced SEARCH/REPLACE block(s).[/]")
+
     if not plan:
         console.print("[yellow]No markdown code blocks found in input.[/]")
         return 1

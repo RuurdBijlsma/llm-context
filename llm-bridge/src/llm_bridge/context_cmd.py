@@ -168,9 +168,8 @@ def format_file_section(
             body += "\n"
         header = f"## File: {rel_display} (lines {s}-{e} of {total})"
     else:
-        total = len(text.splitlines())
         body = text if (not text or text.endswith("\n")) else text + "\n"
-        header = f"## File: {rel_display} ({total} lines)"
+        header = f"## File: {rel_display}"
 
     fence = choose_fence(body)
     return f"{header}\n{fence}\n{body}{fence}\n\n", None
