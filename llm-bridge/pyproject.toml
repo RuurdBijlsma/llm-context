@@ -1,7 +1,20 @@
 [project]
 name = "llm-bridge"
 version = "0.1.0"
-description = "Add your description here"
+description = "Human-as-MCP clipboard bridge for web AI coding sessions"
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "pyperclip>=1.9.0",
+    "rich>=13.9.0",
+]
+
+[project.scripts]
+llm = "llm_bridge.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llm_bridge"]

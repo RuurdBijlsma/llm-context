@@ -1,0 +1,1 @@
+uv run --project "$PSScriptRoot\llm-bridge" llm @args
