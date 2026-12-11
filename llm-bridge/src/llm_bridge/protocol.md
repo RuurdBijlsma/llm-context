@@ -13,6 +13,7 @@ Supported request lines:
 - `grep: <literal-or-regex>` — search repository files (`git grep` / `rg`)
 - `diff:` or `diff: <ref>` — uncommitted diff (or diff against `<ref>`, e.g. `diff: main` or `diff: staged`)
 - `log:` or `log: <n>` — recent `git log --oneline` entries
+- `tree:` or `tree: <subdir>` — directory tree with line counts
 - `status:` — `git status --short`
 
 Example request:

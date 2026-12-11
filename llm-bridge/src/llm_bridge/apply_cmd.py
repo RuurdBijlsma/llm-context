@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from llm_bridge.clipboard import read_html_clipboard, read_text, write_text
-from llm_bridge.repo import build_repo_name_index, run_git
+from llm_bridge.repo import build_repo_name_index, is_binary_file, run_git
 
 console = Console()
 
@@ -33,7 +33,7 @@ EXPLICIT_FILE_HEADER_RE = re.compile(
 )
 
 SEARCH_MARKER_RE = re.compile(r"^<{5,}\s*SEARCH\s*$")
-SEP_MARKER_RE = re.compile(r"^={5,}\s*$")
+SEP_MARKER_RE = re.compile(r"^={7,}\s*$")
 REPLACE_MARKER_RE = re.compile(r"^>{5,}\s*REPLACE\s*$")
 
 NON_FILE_PROSE_LANGS = {
@@ -193,7 +193,7 @@ def extract_path_for_block(
         if c and "/" in c:
             return _accept_path_for_language(c, language)
 
-    for token in info_string.strip().split()[1:]:
+    for token in info_string.strip().split():
         c = clean_candidate(token)
         if c and "/" in c:
             return _accept_path_for_language(c, language)
@@ -232,7 +232,10 @@ def extract_path_for_block(
                 continue
             m = COMMENT_PREFIX_RE.match(line)
             if m:
-                c = clean_candidate(m.group(1))
+                comment_body = re.sub(
+                    r"^(?:file|path)\s*:\s*", "", m.group(1).strip(), flags=re.IGNORECASE
+                )
+                c = clean_candidate(comment_body)
                 if c and "/" in c:
                     return _accept_path_for_language(c, language)
             break
@@ -447,8 +450,39 @@ def has_partial_markers(content: str) -> bool:
     return any(any(pat.match(line) for pat in PARTIAL_MARKERS) for line in content.splitlines())
 
 
-def contains_search_replace(content_lines: list[str]) -> bool:
-    return any(SEARCH_MARKER_RE.match(ln) for ln in content_lines)
+def contains_search_replace(content_lines: list[str], is_markdown: bool = False) -> bool:
+    if not is_markdown:
+        return any(SEARCH_MARKER_RE.match(ln) for ln in content_lines)
+
+    first_non_empty = next((ln for ln in content_lines if ln.strip()), "")
+    if SEARCH_MARKER_RE.match(first_non_empty):
+        return True
+
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for ln in content_lines:
+        if not in_fence:
+            m = FENCE_OPEN_RE.match(ln)
+            if m:
+                fence = m.group(1)
+                if not (fence[0] == "`" and "`" in m.group(2).strip()):
+                    in_fence = True
+                    fence_char = fence[0]
+                    fence_len = len(fence)
+                    continue
+            if SEARCH_MARKER_RE.match(ln):
+                return True
+        else:
+            stripped = ln.lstrip(" ")
+            indent = len(ln) - len(stripped)
+            if (
+                indent <= 3
+                and stripped.startswith(fence_char * fence_len)
+                and set(stripped.rstrip()) == {fence_char}
+            ):
+                in_fence = False
+    return False
 
 
 def parse_search_replace_hunks(content_lines: list[str]) -> tuple[list[SearchReplaceHunk], str | None]:
@@ -615,7 +649,10 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
     for idx, (info, preceding, content_lines, truncated) in enumerate(raw_blocks, start=1):
         language = info.split()[0].split(":")[0] if info else ""
         raw_path = extract_path_for_block(info, language, preceding, content_lines)
-        is_patch_mode = contains_search_replace(content_lines)
+        is_markdown = language.lower() in {"md", "markdown", "mdx"} or (
+            raw_path is not None and raw_path.lower().endswith((".md", ".markdown", ".mdx"))
+        )
+        is_patch_mode = contains_search_replace(content_lines, is_markdown=is_markdown)
         mode = "PATCH" if is_patch_mode else "FULL"
         body = ("\n".join(content_lines) + "\n") if content_lines else ""
 
@@ -742,6 +779,25 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
 
         rel_display = rel_from_root.as_posix()
 
+        if target.exists() and target.is_dir():
+            plan.append(
+                ParsedBlock(
+                    index=idx,
+                    raw_path=raw_path,
+                    resolved_path=None,
+                    rel_display=rel_display,
+                    language=language,
+                    mode=mode,
+                    content="",
+                    truncated=False,
+                    status="UNSAFE",
+                    note="Target path is a directory",
+                    error_detail=f"`{rel_display}` is a directory on disk.",
+                    selected=False,
+                )
+            )
+            continue
+
         # --- PATCH MODE (SEARCH / REPLACE) ---
         if is_patch_mode:
             if target not in staged_content:
@@ -763,11 +819,47 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
                         )
                     )
                     continue
+                if is_binary_file(target):
+                    plan.append(
+                        ParsedBlock(
+                            index=idx,
+                            raw_path=raw_path,
+                            resolved_path=target,
+                            rel_display=rel_display,
+                            language=language,
+                            mode="PATCH",
+                            content="",
+                            truncated=False,
+                            status="PATCH_FAIL",
+                            note="Target appears to be a binary file",
+                            error_detail=f"`{rel_display}` appears to be binary; cannot apply SEARCH/REPLACE.",
+                            selected=False,
+                        )
+                    )
+                    continue
                 raw_existing = target.read_bytes()
+                try:
+                    decoded_existing = raw_existing.decode("utf-8")
+                except UnicodeDecodeError:
+                    plan.append(
+                        ParsedBlock(
+                            index=idx,
+                            raw_path=raw_path,
+                            resolved_path=target,
+                            rel_display=rel_display,
+                            language=language,
+                            mode="PATCH",
+                            content="",
+                            truncated=False,
+                            status="PATCH_FAIL",
+                            note="Target file is not valid UTF-8",
+                            error_detail=f"`{rel_display}` is not valid UTF-8; refusing to patch to avoid encoding corruption.",
+                            selected=False,
+                        )
+                    )
+                    continue
                 staged_le[target] = detect_line_ending(raw_existing)
-                existing_norm = (
-                    raw_existing.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-                )
+                existing_norm = decoded_existing.replace("\r\n", "\n").replace("\r", "\n")
                 disk_content[target] = existing_norm
                 staged_content[target] = existing_norm
 
@@ -936,6 +1028,8 @@ def build_plan(text: str, root: Path) -> list[ParsedBlock]:
         old_lines = existing_norm.splitlines()
         new_lines = body.splitlines()
         added, removed = count_line_delta(existing_norm, body)
+        if added == 0 and removed == 0:
+            note_parts.append("trailing newline")
 
         partial_reasons: list[str] = []
         if has_partial_markers(body):
@@ -1063,6 +1157,7 @@ def write_selected(plan: list[ParsedBlock], include_warnings: bool = True) -> tu
         if not include_warnings and item.status == "WARN_PARTIAL":
             skipped_warnings += 1
             continue
+        existed_before = item.resolved_path.exists()
         try:
             item.resolved_path.parent.mkdir(parents=True, exist_ok=True)
             out_text = item.content.replace("\n", item.line_ending)
@@ -1070,7 +1165,7 @@ def write_selected(plan: list[ParsedBlock], include_warnings: bool = True) -> tu
         except OSError as exc:
             console.print(f"[bold red]Failed to write {item.rel_display}:[/] {exc}")
             continue
-        if item.status == "NEW":
+        if not existed_before:
             created += 1
         else:
             updated += 1

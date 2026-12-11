@@ -6,6 +6,7 @@ from llm_bridge.context_cmd import (
     extract_request_lines_from_text,
     parse_request_lines,
     resolve_requests_to_markdown,
+    run_git_diff_section,
     run_safe_grep,
 )
 
@@ -88,3 +89,48 @@ def test_run_safe_grep_truncation_and_llmignore(tmp_path: Path):
     assert "ignored.txt" not in out
     assert "kept.py" in out
     assert "2 shown, truncated" in out
+
+
+def test_run_safe_grep_literal_fallback_on_regex_metachars(tmp_path: Path):
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "code.py").write_text("val = items[0] + fn(x\n", encoding="utf-8")
+    subprocess.run(["git", "add", "code.py"], cwd=tmp_path, check=True, capture_output=True)
+
+    out = run_safe_grep(tmp_path, "fn(x")
+    assert "code.py:1:" in out
+    assert "literal" in out
+
+
+def test_diff_rejects_git_flag_injection(tmp_path: Path):
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    out = run_git_diff_section(tmp_path, "--output=pwned.txt")
+    assert "ERROR: invalid diff target" in out
+    assert not (tmp_path / "pwned.txt").exists()
+
+
+def test_single_line_slice_directives_and_max_bytes(tmp_path: Path):
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    lines = [f"line {i}" for i in range(1, 101)]
+    (tmp_path / "long.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (tmp_path / "huge.txt").write_text("x" * 500, encoding="utf-8")
+    subprocess.run(["git", "add", "long.py", "huge.txt"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "init"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+
+    reqs = parse_request_lines(
+        ["long.py:40", "huge.txt", "log: 5", "status:", "tree:"],
+        tmp_path,
+    )
+    md, count, warnings = resolve_requests_to_markdown(reqs, tmp_path, max_bytes=100)
+
+    assert count == 1
+    assert "(lines 15-65 of 100)" in md
+    assert "SKIPPED: 500B > 100B limit" in md
+    assert "## Git Log" in md
+    assert "## Git Status" in md
+    assert "## File & Directory Structure" in md
+    assert len(warnings) == 1

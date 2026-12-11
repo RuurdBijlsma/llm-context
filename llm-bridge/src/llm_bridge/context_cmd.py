@@ -261,13 +261,14 @@ def format_file_section(
     return f"{header}\n{fence}\n{body}{fence}\n\n", None
 
 
-def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_matches: int = 60) -> str:
-    if not pattern:
-        return "## Grep: [EMPTY PATTERN]\n\n"
-
-    ignores = DEFAULT_ADDITIONAL_IGNORES + load_llmignore(root)
-
-    # Prefer ripgrep if available, otherwise git grep
+def _run_rg(
+    root: Path,
+    pattern: str,
+    ignores: tuple[str, ...],
+    path_scope: str | None,
+    max_matches: int,
+    fixed_strings: bool = False,
+) -> subprocess.CompletedProcess[str] | None:
     rg_cmd = [
         "rg",
         "-n",
@@ -275,16 +276,15 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
         "--color=never",
         "-m",
         str(max_matches + 1),
-        *rg_exclude_globs(ignores),
-        "--",
-        pattern,
     ]
+    if fixed_strings:
+        rg_cmd.append("-F")
+    rg_cmd.extend([*rg_exclude_globs(ignores), "--", pattern])
     if path_scope:
         rg_cmd.append(path_scope)
 
-    res = None
     try:
-        res = subprocess.run(
+        return subprocess.run(
             rg_cmd,
             cwd=root,
             capture_output=True,
@@ -294,16 +294,40 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
             check=False,
         )
     except FileNotFoundError:
-        res = None
+        return None
+
+
+def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_matches: int = 60) -> str:
+    if not pattern:
+        return "## Grep: [EMPTY PATTERN]\n\n"
+
+    ignores = DEFAULT_ADDITIONAL_IGNORES + load_llmignore(root)
+    literal_fallback = False
+
+    # Prefer ripgrep if available, otherwise git grep; fall back to fixed-string on regex parse errors
+    res = _run_rg(root, pattern, ignores, path_scope, max_matches, fixed_strings=False)
+    if res is not None and res.returncode >= 2:
+        retry = _run_rg(root, pattern, ignores, path_scope, max_matches, fixed_strings=True)
+        if retry is not None and retry.returncode in {0, 1}:
+            res = retry
+            literal_fallback = True
 
     if res is None:
         excludes = git_exclude_pathspecs(ignores)
         scope = path_scope or "."
-        git_args = ["grep", "-n", "-I", "--", pattern, scope, *excludes]
-        res = run_git(git_args, root)
+        res = run_git(["grep", "-n", "-I", "--", pattern, scope, *excludes], root)
+        if res is not None and res.returncode >= 2:
+            retry = run_git(["grep", "-n", "-I", "-F", "--", pattern, scope, *excludes], root)
+            if retry is not None and retry.returncode in {0, 1}:
+                res = retry
+                literal_fallback = True
 
     if res is None:
         return f"## Grep: `{pattern}` [ERROR: neither rg nor git available]\n\n"
+
+    if res.returncode >= 2:
+        err = res.stderr.strip() or f"exit code {res.returncode}"
+        return f"## Grep: `{pattern}` [ERROR: {err}]\n\n"
 
     lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
     if not lines:
@@ -318,6 +342,9 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
     else:
         count_label = f"{total_matches} matches"
 
+    if literal_fallback:
+        count_label = f"literal, {count_label}"
+
     body = "\n".join(lines) + truncated_note + "\n"
     fence = choose_fence(body)
     return f"## Grep: `{pattern}` ({count_label})\n{fence}\n{body}{fence}\n\n"
@@ -329,6 +356,8 @@ def run_git_diff_section(root: Path, target_arg: str = "", content_ignores: tupl
         diff_args = ["diff", "--cached"]
         label = "staged"
     elif target:
+        if target.startswith("-") or any(ch.isspace() for ch in target):
+            return f"## Git Diff ({target}) [ERROR: invalid diff target]\n\n"
         diff_args = ["diff", target]
         label = target
     else:
