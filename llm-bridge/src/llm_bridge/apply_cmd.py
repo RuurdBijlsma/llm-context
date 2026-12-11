@@ -122,8 +122,9 @@ def clean_candidate(raw: str) -> str | None:
         return None
 
     is_dotfile = name.startswith(".") and len(name) > 1
+    is_git_internal = ".git" in s.split("/")
     has_ext = "." in name and not name.endswith(".") and (len(name.rsplit(".", 1)[-1]) <= 12 or is_dotfile)
-    if has_ext or name in EXTENSIONLESS_NAMES:
+    if has_ext or name in EXTENSIONLESS_NAMES or is_git_internal:
         return s
     return None
 
@@ -1102,7 +1103,7 @@ def apply_selection_command(plan: list[ParsedBlock], expr: str) -> None:
     expr = expr.strip()
     if not expr:
         return
-    exclude_mode = expr.startswith("!") or expr.startswith("-")
+    exclude_mode = expr.startswith(("!", "-"))
     raw = expr[1:] if exclude_mode else expr
 
     chosen: set[int] = set()
