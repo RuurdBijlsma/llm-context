@@ -134,7 +134,12 @@ def parse_request_lines(
             continue
 
         # Check literal path first (in case filename has weird chars)
-        norm = cleaned.replace("\\", "/").lstrip("./") if not Path(cleaned).is_absolute() else cleaned
+        if Path(cleaned).is_absolute():
+            norm = cleaned
+        else:
+            norm = cleaned.replace("\\", "/")
+            while norm.startswith("./"):
+                norm = norm[2:]
         candidate_path = Path(norm) if Path(norm).is_absolute() else (root / norm)
         if candidate_path.exists():
             requests.append(
@@ -269,7 +274,7 @@ def run_safe_grep(root: Path, pattern: str, path_scope: str | None = None, max_m
         "--no-heading",
         "--color=never",
         "-m",
-        str(max_matches),
+        str(max_matches + 1),
         *rg_exclude_globs(ignores),
         "--",
         pattern,
@@ -477,7 +482,9 @@ def resolve_requests_to_markdown(
             sec, _ = build_tree_section(root, subdir=subdir, max_bytes=max_bytes)
             chunks.append(sec)
         elif req.kind == "glob":
-            pat = req.arg.lstrip("./")
+            pat = req.arg
+            while pat.startswith("./"):
+                pat = pat[2:]
             matched = [f for f in get_repo_files() if PurePosixPath(f).full_match(pat)]
             if not matched:
                 warnings.append(f"Glob matched 0 files: {req.raw}")

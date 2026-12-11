@@ -45,7 +45,7 @@ def test_glob_supports_double_star_zero_dirs(tmp_path: Path):
 
 
 def test_blocks_path_traversal_for_ai_requests(tmp_path: Path):
-    outside = tmp_path.parent / "secret.txt"
+    outside = tmp_path / "secret.txt"
     outside.write_text("topsecret", encoding="utf-8")
     repo = tmp_path / "repo"
     repo.mkdir()
